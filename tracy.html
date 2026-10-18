@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Kuai Tracking · Tracy · Pallet Finder</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<meta name="theme-color" content="#0b0f10">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Saira:wght@400;500;600;700&family=Chivo+Mono:wght@400;500;600;700&family=Noto+Sans+SC:wght@500;700&display=swap">
+<link rel="stylesheet" href="style.css?v=214">
+<script>window.KT_TRACY = true;</script>
+</head>
+<body class="tracy">
+<header class="tracy-top">
+  <div class="tracy-brand">KUAI TRACKING <b class="cn">快追踪</b></div>
+  <div id="weekNo" class="tracy-week">第—周</div>
+</header>
+<main class="tracy-main">
+  <h1 class="tracy-h">Pallet Finder</h1>
+  <input id="pfInput" class="pf-input tracy-pf" type="search" inputmode="numeric" placeholder="🔍 Pallet number (or part of it)" autocomplete="off" aria-label="Pallet number">
+  <div id="pfResults" class="pf-results"></div>
+</main>
+
+<div id="gate" class="gate">
+  <p id="gateText" class="sr-only">Sign in as Tracy to open Pallet Finder.</p>
+  <div class="gate-shot" id="gateShot" data-scene="2">
+    <img id="gateArt" class="gate-art" src="img/gate-opt2.jpg?v=52" width="3840" height="2160" alt="Kuai Tracking" decoding="async" draggable="false">
+    <form id="gateForm" class="gate-panel" autocomplete="on">
+      <div class="gp-lock" aria-hidden="true"></div>
+      <div class="gp-head">
+        <div class="gp-title" id="gatePanelTitle">Tracy access</div>
+        <div class="gp-sub" id="gatePanelSub">Pallet Finder only.</div>
+      </div>
+      <label class="gp-field gp-user">
+        <span class="gp-lab" id="gateUserLab">User</span>
+        <input id="gateUser" type="text" value="Tracy" autocomplete="username" aria-label="User">
+      </label>
+      <label class="gp-field gp-pass">
+        <span class="gp-lab" id="gatePassLab">Password</span>
+        <span class="gp-input-wrap">
+          <input id="gatePw" type="password" autocomplete="current-password" placeholder="" aria-label="Password">
+          <button type="button" class="gp-eye" id="gateEye" aria-label="Show password" title="Show password"></button>
+        </span>
+      </label>
+      <button type="submit" class="gp-go" id="gateGo">Open Pallet Finder</button>
+      <div id="gateErr" class="gp-err" hidden></div>
+    </form>
+  </div>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+<script src="app.js?v=214"></script>
+</body>
+</html>
