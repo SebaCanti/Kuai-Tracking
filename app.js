@@ -316,7 +316,7 @@ const CCOLS = [
   { k: 'pallets', t: 'Pallets', ed: 1, n: 1 },
   { k: 'openingSold', t: '% Sold at Opening', ed: 1, n: 1 },
   { k: 'pct', t: '% of Container Sold', ed: 1, n: 1 },
-  { k: 'qcReportRequested', t: 'QC Report Requested', ed: 1 },
+  { k: 'qcReportRequested', t: 'QC Report Requested/Sent', ed: 1 },
   { k: 'qc', t: 'QC Report / Thermograph' },
 ];
 // github.io / phone: browser cannot open Drive/OneDrive files (Drive app on the phone is not a web filesystem).
@@ -540,6 +540,13 @@ function renderContainers() {
 
 // Fruit Color or LOF / LOF - SUBCLIENT (same China office for Tracking styling)
 const isFruitColor = c => /fruit\s*colou?r/i.test(c.client || '') || /^LOF\b/i.test(String(c.client || '').trim());
+const normQcReq = raw => {
+  const s = String(raw ?? '').trim();
+  if (/^yes$/i.test(s)) return 'Yes';
+  if (/^sent$/i.test(s)) return 'Sent';
+  if (/^no$/i.test(s)) return 'No';
+  return '';
+};
 function cellHTML(c, s, col, terms) {
   if (col.k === 'etaDiff') { const d = etaDiff(c); return `<td data-k="etaDiff" class="${d === null ? '' : d > 0 ? 'late' : d < 0 ? 'early' : 'ontime'}">${esc(etaDiffText(c))}</td>`; }
   if (col.k === 'openingPrices') {
@@ -561,9 +568,11 @@ function cellHTML(c, s, col, terms) {
     return `<td class="eta-cell ${!eff ? 'empty' : ''}" data-k="eta" title="${esc(tip)}">${highlight(v, terms)}</td>`;
   }
   if (col.k === 'qcReportRequested') {
-    const cur = /^yes$/i.test(String(c.qcReportRequested || '').trim()) ? 'Yes' : /^no$/i.test(String(c.qcReportRequested || '').trim()) ? 'No' : '';
-    return `<td class="ed qcreq-cell" data-k="qcReportRequested" title="QC Report Requested: ${esc(cur || '—')}">
-      <button type="button" class="qcreq ${cur === 'Yes' ? 'on yes' : ''}" data-qcreq="Yes" aria-pressed="${cur === 'Yes' ? 'true' : 'false'}">Yes</button>
+    const cur = normQcReq(c.qcReportRequested);
+    const yesOn = cur === 'Yes' || cur === 'Sent';
+    const yesLab = cur === 'Sent' ? 'Sent' : 'Yes';
+    return `<td class="ed qcreq-cell" data-k="qcReportRequested" title="QC Report Requested/Sent: ${esc(cur || '—')}">
+      <button type="button" class="qcreq ${yesOn ? (cur === 'Sent' ? 'on sent' : 'on yes') : ''}" data-qcreq="Yes" aria-pressed="${yesOn ? 'true' : 'false'}">${yesLab}</button>
       <button type="button" class="qcreq ${cur === 'No' ? 'on no' : ''}" data-qcreq="No" aria-pressed="${cur === 'No' ? 'true' : 'false'}">No</button>
     </td>`;
   }
@@ -2586,8 +2595,7 @@ async function patchContainer(c, patch) {
   if (isHistSeason() || c.readOnly) { toast('Season 2025-2026 is read-only.', true); return false; }
   if ('openingSold' in patch) { patch.openingSold = String(patch.openingSold ?? '').trim(); if (patch.openingSold && num(patch.openingSold) === null) { toast('% Sold at Opening: type the number of pallets sold at the opening.', true); return false; } }
   if ('qcReportRequested' in patch) {
-    const raw = String(patch.qcReportRequested ?? '').trim();
-    patch.qcReportRequested = /^yes$/i.test(raw) ? 'Yes' : /^no$/i.test(raw) ? 'No' : '';
+    patch.qcReportRequested = normQcReq(patch.qcReportRequested);
   }
   if ('openingSold' in patch || 'soldByDay' in patch) {
     // the day the container reaches 100% becomes its Sales End
@@ -2699,18 +2707,14 @@ function ensureThermoPanel() {
 }
 function renderThermoPanel() {
   const el = ensureThermoPanel();
-  const jobs = Object.values(state.thermo.jobs).filter(j => j.status === 'queued' || j.status === 'running' || (j.status === 'ready' && !j.consumed));
+  // V218 · only in-progress jobs; ready/error leave the mini panel immediately (dialog handles ready)
+  const jobs = Object.values(state.thermo.jobs).filter(j => j.status === 'queued' || j.status === 'running');
   if (!jobs.length) { el.hidden = true; el.innerHTML = ''; return; }
   el.hidden = false;
   el.innerHTML = `<div class="thermo-panel-h">Thermograph downloads</div>` + jobs.map(j => {
     const pct = Math.round(j.progress || 0);
-    const busy = j.status === 'queued' || j.status === 'running';
-    const st = j.status === 'ready' ? 'Ready' : j.status === 'error' ? 'Failed' : `Downloading ${pct}%`;
-    const xBtn = busy
-      ? `<button type="button" class="thermo-x" data-thermocancel="${esc(j.id)}" title="Cancel download" aria-label="Cancel download">×</button>`
-      : `<span class="thermo-x-spacer"></span>`;
-    return `<div class="thermo-panel-row ${j.status}"><b>${esc(j.display || '')}</b> · ${esc(j.deviceId)}<span>${esc(st)}</span>
-      <div class="thermo-bar-row">${xBtn}<div class="thermo-bar"><i style="width:${j.status === 'ready' ? 100 : pct}%"></i></div></div></div>`;
+    return `<div class="thermo-panel-row ${j.status}"><b>${esc(j.display || '')}</b> · ${esc(j.deviceId)}<span>Downloading ${pct}%</span>
+      <div class="thermo-bar-row"><button type="button" class="thermo-x" data-thermocancel="${esc(j.id)}" title="Cancel download" aria-label="Cancel download">×</button><div class="thermo-bar"><i style="width:${pct}%"></i></div></div></div>`;
   }).join('');
   if (!el._cancelBound) {
     el._cancelBound = true;
@@ -2765,6 +2769,10 @@ function refreshThermoButtons() {
 function startThermoPoll() {
   if (state.thermo.poll) return;
   state.thermo.poll = setInterval(async () => {
+    // If a thermo dialog was closed without clearing the lock, unblock so Ready popups can appear
+    if (state.thermo.dialogBusy && !document.querySelector('.opbox.thermo-dlg')) {
+      state.thermo.dialogBusy = false;
+    }
     const active = Object.values(state.thermo.jobs).filter(j => j.status === 'queued' || j.status === 'running');
     if (!active.length && !state.thermo.queue.length && !state.thermo.dialogBusy) {
       clearInterval(state.thermo.poll); state.thermo.poll = null;
@@ -2789,7 +2797,7 @@ function startThermoPoll() {
         if (next.status === 'error') toast(`Thermograph ${next.deviceId}: ${next.error || 'failed'}`, true);
       } catch { }
     }
-    refreshThermoButtons();
+    refreshThermoButtons(); // hides mini panel as soon as status leaves queued/running
     pumpThermoDialogs();
   }, 1200);
 }
@@ -2815,11 +2823,18 @@ async function startThermoDownload(code, vesselCode, transport) {
   }
 }
 function pumpThermoDialogs() {
-  if (state.thermo.dialogBusy) return;
+  if (state.thermo.dialogBusy) {
+    if (document.querySelector('.opbox.thermo-dlg')) return;
+    state.thermo.dialogBusy = false;
+  }
   const id = state.thermo.queue.shift();
   if (!id) return;
   const job = state.thermo.jobs[id];
-  if (!job || job.status !== 'ready') return;
+  if (!job || job.status !== 'ready') {
+    // skip stale queue entries and keep pumping
+    if (state.thermo.queue.length) pumpThermoDialogs();
+    return;
+  }
   state.thermo.dialogBusy = true;
   showThermoReadyDialog(job);
 }
@@ -2858,12 +2873,23 @@ function showThermoReadyDialog(job) {
       state.thermo.dialogBusy = false;
       pumpThermoDialogs();
     };
-    // Visualization-link / other viewers: download only — never save or create QC folders
-    if (!canSaveThermoToQc()) { done(); return; }
-    showThermoSaveQcDialog(job, done);
+    const openView = async (preferPath) => {
+      try {
+        await api('/api/thermo/job/' + job.id + '/open', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(preferPath ? { path: preferPath } : {}),
+        });
+      } catch (err) {
+        toast(err.message || 'Could not open thermograph.', true);
+      }
+    };
+    // Visualization-link / other viewers: download + open only — never save or create QC folders
+    if (!canSaveThermoToQc()) { await openView(); done(); return; }
+    showThermoSaveQcDialog(job, done, openView);
   });
 }
-function showThermoSaveQcDialog(job, done) {
+function showThermoSaveQcDialog(job, done, openView) {
   const box = document.createElement('div');
   box.className = 'opbox thermo-dlg';
   box.innerHTML = `<div class="op-head">Save to QC Reports?</div>
@@ -2878,7 +2904,12 @@ function showThermoSaveQcDialog(job, done) {
   box.style.left = Math.max(8, (innerWidth - 460) / 2) + 'px';
   box.addEventListener('click', async e => {
     const a = e.target.closest('[data-a]')?.dataset.a;
-    if (a === 'no') { box.remove(); done(); return; }
+    if (a === 'no') {
+      box.remove();
+      if (openView) await openView();
+      done();
+      return;
+    }
     if (a !== 'save') return;
     try {
       let result = await api('/api/thermo/job/' + job.id + '/save-qc', {
@@ -2886,20 +2917,23 @@ function showThermoSaveQcDialog(job, done) {
       });
       if (result.needCreate) {
         box.remove();
-        showThermoCreateFolderDialog(job, result.suggested || job.display, done);
+        showThermoCreateFolderDialog(job, result.suggested || job.display, done, openView);
         return;
       }
       toast(`Saved ${result.fileName} in ${result.folder}.`);
       await loadQcReports(true);
       renderContainers();
       box.remove();
+      // Prefer the saved QC copy when opening for view
+      const savedPath = Array.isArray(result.written) && result.written[0] ? String(result.written[0]) : '';
+      if (openView) await openView(savedPath || undefined);
       done();
     } catch (err) {
       toast(err.message || 'Could not save to QC folder.', true);
     }
   });
 }
-function showThermoCreateFolderDialog(job, suggested, done) {
+function showThermoCreateFolderDialog(job, suggested, done, openView) {
   const box = document.createElement('div');
   box.className = 'opbox thermo-dlg';
   box.innerHTML = `<div class="op-head">Create QC folder?</div>
@@ -2913,7 +2947,12 @@ function showThermoCreateFolderDialog(job, suggested, done) {
   box.style.left = Math.max(8, (innerWidth - 420) / 2) + 'px';
   box.addEventListener('click', async e => {
     const a = e.target.closest('[data-a]')?.dataset.a;
-    if (a === 'no') { box.remove(); done(); return; }
+    if (a === 'no') {
+      box.remove();
+      if (openView) await openView();
+      done();
+      return;
+    }
     if (a !== 'yes') return;
     try {
       const result = await api('/api/thermo/job/' + job.id + '/save-qc', {
@@ -2923,6 +2962,8 @@ function showThermoCreateFolderDialog(job, suggested, done) {
       await loadQcReports(true);
       renderContainers();
       box.remove();
+      const savedPath = Array.isArray(result.written) && result.written[0] ? String(result.written[0]) : '';
+      if (openView) await openView(savedPath || undefined);
       done();
     } catch (err) {
       toast(err.message || 'Could not create folder.', true);
@@ -3101,7 +3142,14 @@ function startDailyEdit(td, r) {
   if (input.type === 'date') input.addEventListener('change', () => { if (input.value) finish(true); });
 }
 
-const kgUI = v => { const s = String(v).trim(); if (!s) return ''; if (/^\d+([.,]\d+)?$/.test(s)) return s + ' kg'; return s.replace(/\s*(kgs?|kilos?|kilogram(s)?)\.?$/i, ' kg'); };
+// V220 · "5.0 kg" → "5 kg" (cherries / simple box weights)
+const kgUI = v => {
+  let s = String(v).trim();
+  if (!s) return '';
+  if (/^\d+([.,]\d+)?$/.test(s)) s = s.replace(',', '.') + ' kg';
+  else s = s.replace(/\s*(kgs?|kilos?|kilogram(s)?)\.?$/i, ' kg');
+  return s.replace(/\b(\d+)\.0(\s*kg)\b/gi, '$1$2');
+};
 const isFC = name => /fruit\s*colou?r/i.test(name || '');
 // LOF / LOF-SUBCLIENT = our office (same as Fruit Color for price alerts)
 const isLofClient = name => /^LOF\b/i.test(String(name || '').trim());
@@ -4050,7 +4098,8 @@ function bind() {
       .sort((a, b) => String(a.ata).slice(0, 10).localeCompare(String(b.ata).slice(0, 10))
         || String(a.vesselName || '').localeCompare(String(b.vesselName || ''))
         || String(a.vesselCode || '').localeCompare(String(b.vesselCode || ''), undefined, { numeric: true }));
-    const cols = CCOLS.filter(c => !['survey', 'claim', 'comments', 'openingPrices', 'qc'].includes(c.k));
+    // V220 · Chile Office XLSX: omit QC Report Requested/Sent (and Survey/Claim/Comments/Opening Prices/QC)
+    const cols = CCOLS.filter(c => !['survey', 'claim', 'comments', 'openingPrices', 'qc', 'qcReportRequested'].includes(c.k));
     // Excel sheet tab ≤31 chars — longer names truncate (e.g. "...Office) 0")
     const name = `Tracking (Chile Office) ${fmt(today)}.xlsx`;
     const header = [...cols.map(c => c.t), ...DETAIL_COLS.map(d => d[1])];
@@ -4157,10 +4206,15 @@ function bind() {
       if (!btn) return;
       e.preventDefault();
       e.stopPropagation();
-      if (state.viewOnly || isHistSeason()) { toast('QC Report Requested is read-only here.', true); return; }
-      if (!state.edit) { toast('Turn on Edit mode in Settings to set QC Report Requested.', true); return; }
-      const v = btn.dataset.qcreq === 'Yes' ? 'Yes' : 'No';
-      if (String(c.qcReportRequested || '') === v) return;
+      if (state.viewOnly || isHistSeason()) { toast('QC Report Requested/Sent is read-only here.', true); return; }
+      if (!state.edit) { toast('Turn on Edit mode in Settings to set QC Report Requested/Sent.', true); return; }
+      const cur = normQcReq(c.qcReportRequested);
+      let v;
+      if (btn.dataset.qcreq === 'No') v = cur === 'No' ? '' : 'No';
+      else if (cur === 'Yes') v = 'Sent';
+      else if (cur === 'Sent') v = '';
+      else v = 'Yes';
+      if (cur === v) return;
       patchContainer(c, { qcReportRequested: v }).then(ok => { if (ok) renderContainers(); });
       return;
     }
@@ -4215,8 +4269,15 @@ function bind() {
       key: el.dataset.upkey,
       field: el.dataset.upfield,
     }));
+    const packEl = $('#upPackType');
+    const defaultPackType = packEl ? String(packEl.value || '').trim() : '';
+    if ($('#upAskPack') && !defaultPackType) {
+      toast('Please type the Packing Type for this file (e.g. CARTÓN MALETA 5 KG).', true);
+      packEl?.focus();
+      return;
+    }
     $('#upDlg').hidden = true;
-    upDecide?.({ go: true, updates });
+    upDecide?.({ go: true, updates, defaultPackType });
     upDecide = null;
   });
   $('#upCancel').addEventListener('click', () => { $('#upDlg').hidden = true; upDecide?.({ go: false }); upDecide = null; });
@@ -4710,15 +4771,13 @@ async function runUploadFiles(fileList) {
       showUploadSummary(f.name, preview);
       const decide = await new Promise(res => { upDecide = res; });
       if (!decide?.go) { toast(`${f.name}: cancelled. Nothing was loaded.`); continue; }
-      const r = await api('/api/import', {
-        method: 'POST',
-        headers: {
-          'X-Filename': encodeURIComponent(f.name),
-          'X-Load-Id': loadId,
-          'X-Apply-Updates': encodeURIComponent(JSON.stringify(decide.updates || [])),
-        },
-        body: f,
-      });
+      const headers = {
+        'X-Filename': encodeURIComponent(f.name),
+        'X-Load-Id': loadId,
+        'X-Apply-Updates': encodeURIComponent(JSON.stringify(decide.updates || [])),
+      };
+      if (decide.defaultPackType) headers['X-Default-Pack-Type'] = encodeURIComponent(decide.defaultPackType);
+      const r = await api('/api/import', { method: 'POST', headers, body: f });
       await load(); if (!$('#adjPanel').hidden) renderAdj();
       const bits = [];
       if ((r.newCodes || []).length) bits.push(`${r.newCodes.length} new`);
@@ -4923,6 +4982,11 @@ function showUploadSummary(name, r) {
     ${(r.dualAm || []).length ? `<p class="up-sub">ℹ Same Cod Nave as <b>Air and Sea</b> (kept separate): ${r.dualAm.map(c => `<b>${esc(c)}</b>`).join(', ')}. A and M with the same number are different cargos.</p>` : ''}
     ${(r.noId || []).length ? `<p class="up-sub err">⚠ ${r.noId.length} vessel code${r.noId.length > 1 ? 's have' : ' has'} no ${r.noId.some(x => /^A/i.test(x.transport)) ? 'booking' : 'container number'} in the file and ${r.noId.length > 1 ? 'were' : 'was'} identified by vessel code: ${r.noId.map(x => `<b>${esc(x.code)}</b> ${/^A/i.test(x.transport) ? 'Air' : 'Sea'} (${esc(x.vessel)})`).join(', ')}. Add the ${r.noId.some(x => /^A/i.test(x.transport)) ? 'booking' : 'number'} by hand when you have it.</p>` : ''}
     ${(r.missingCols || []).length ? `<p class="up-sub err">⚠ Column${r.missingCols.length > 1 ? 's' : ''} not found in this file: <b>${r.missingCols.map(esc).join('</b>, <b>')}</b>.</p>` : ''}
+    ${r.askPackType ? `<div class="up-sub err" id="upAskPack">
+      <b>Packing Type missing</b> in this Despacho / Packing List.<br>
+      What Packing Type should we use for these cargos?
+      <input id="upPackType" class="cf-search" type="text" value="CARTÓN MALETA 5 KG" placeholder="e.g. CARTÓN MALETA 5 KG" aria-label="Default Packing Type" style="display:block;width:min(360px,100%);margin-top:8px">
+    </div>` : ''}
     ${nv ? `<p class="up-sub">New vessels: ${r.newVessels.map(esc).join(', ')}</p>` : ''}
     ${(() => {
       const bySp = new Map();
@@ -5212,8 +5276,8 @@ async function pasteInto(s, clip) {
   if (s.t === 'c' && s.k === 'qc') { toast('QC Report is view-only. Click YES to download PDFs.', true); return; }
   if (s.t === 'c' && s.k === 'qcReportRequested') {
     const raw = String(clip.value ?? '').trim();
-    const v = /^y(es)?$/i.test(raw) ? 'Yes' : /^n(o)?$/i.test(raw) ? 'No' : '';
-    if (!v) { toast('QC Report Requested accepts Yes or No.', true); return; }
+    const v = /^sent$/i.test(raw) ? 'Sent' : /^y(es)?$/i.test(raw) ? 'Yes' : /^n(o)?$/i.test(raw) ? 'No' : '';
+    if (!v) { toast('QC Report Requested/Sent accepts Yes, Sent or No.', true); return; }
     if (await patchContainer(rec, { qcReportRequested: v })) { renderContainers(); toast('Pasted.'); }
     return;
   }
@@ -8427,18 +8491,54 @@ const kgOf = w => { const n = String(w || '').replace(/,/g, '.').match(/\d+(\.\d
 const NO_COL = 'Empty field';      // a container with no value for a filter (not in its Despachos)
 const CMP_FILTERS = [['market', 'Market'], ['species', 'Species'], ['variety', 'Variety'], ['envase', 'Cod Envase Operacional'], ['category', 'Category'], ['label', 'Label'], ['vessel', 'Vessel'], ['size', 'Size']];
 state.cmp = { f: {}, pinSz: new Set(), search: {} }; // f: values left out; pinSz: size pin; search: Vessel (etc.) text filter
+const topBd = (c, k) => {
+  const e = Object.entries((c.breakdown || {})[k] || {}).sort((a, b) => b[1] - a[1])[0];
+  return e ? String(e[0]).trim() : '';
+};
+/** QIDU / QILIN → CAT 1 when Category is missing from Despachos. */
+const catFromLabel = label => /^QI(DU|LIN)$/i.test(String(label || '').trim()) ? 'CAT 1' : '';
+/** Cherries: "5.0 kg" → "5 kg". */
+const nwNorm = (w, species) => {
+  let s = String(w || '').trim();
+  if (!s) return '';
+  if (/cherr/i.test(String(species || ''))) s = s.replace(/\b(\d+)\.0(\s*kg)\b/gi, '$1$2');
+  return s;
+};
 // every Despachos line of a container: { market, species, variety, envase, category, label, size, netWeight, packType, vessel, boxes }
 function cmpLines(c) {
   const vessel = U(c.vesselName);
+  const manCat = U(manVal(c, 'category')), manMarket = U(manVal(c, 'market'));
+  const manPack = U(manVal(c, 'packType')), manEnv = U(manVal(c, 'packaging'));
+  const bdPack = U(topBd(c, 'packType')), bdCat = U(topBd(c, 'category'));
+  const fillCat = (cat, label) => U(cat) || manCat || bdCat || catFromLabel(label) || '';
+  const fillPack = pack => U(pack) || manPack || bdPack || '';
   if (c.cmp && Object.keys(c.cmp).length) return Object.entries(c.cmp).map(([k, boxes]) => {
     const [, market, species, variety, envase, category, label, size, netWeight, packType] = k.split('|');
-    return { market: U(market) || NO_COL, species: U(species), variety: U(variety), envase: U(envase) || NO_COL, category: U(category), label: U(label), size: U(size), netWeight, packType: U(packType), vessel, boxes };
+    return {
+      market: U(market) || manMarket || NO_COL, species: U(species), variety: U(variety),
+      envase: U(envase) || manEnv || NO_COL, category: fillCat(category, label),
+      label: U(label), size: U(size), netWeight: nwNorm(netWeight, species || c.species),
+      packType: fillPack(packType), vessel, boxes,
+    };
   });
   // loaded before market / envase code were read: they show up once the Despachos is uploaded again
   return Object.entries(c.combos || {}).filter(([k]) => k.startsWith('v2|')).map(([k, boxes]) => {
     const [, species, variety, netWeight, packType, label, size, category] = k.split('|');
-    return { market: NO_COL, species: U(species), variety: U(variety), envase: NO_COL, category: U(category), label: U(label), size: U(size), netWeight, packType: U(packType), vessel, boxes };
+    return {
+      market: manMarket || NO_COL, species: U(species), variety: U(variety),
+      envase: manEnv || NO_COL, category: fillCat(category, label),
+      label: U(label), size: U(size), netWeight: nwNorm(netWeight, species || c.species),
+      packType: fillPack(packType), vessel, boxes,
+    };
   });
+}
+/** Strict match: Opening Prices Category + Packing Type must equal the Despachos line (after inference fills). */
+function cmpPriceHitsLine(l, p, c) {
+  if (l.size !== U(p.size) || l.species !== U(p.species || c.species) || l.variety !== U(p.variety) || l.label !== U(p.label)) return false;
+  if (p.category && l.category !== U(p.category)) return false;
+  if (p.packType && l.packType !== U(p.packType)) return false;
+  if (p.netWeight && l.netWeight && kgOf(l.netWeight) !== kgOf(p.netWeight)) return false;
+  return true;
 }
 function renderComparativa() {
   const conts = state.containers.map(c => ({ c, lines: cmpLines(c).map(l => { for (const [k] of CMP_FILTERS) if (!l[k]) l[k] = NO_COL; return l; }) })).filter(x => x.lines.length);
@@ -8470,8 +8570,7 @@ function renderComparativa() {
     const days = Object.keys(c.prices || {}).filter(d => c.prices[d]).sort();
     for (const d of (days.length ? days : (c.openingPrices ? [c.salesStart] : []))) for (const p of priceList(c, d)) {
       const n = priceNum(p.price); if (n === null) continue;
-      const hit = sel.some(l => l.size === U(p.size) && l.species === U(p.species || c.species) && l.variety === U(p.variety) && l.label === U(p.label)
-        && (!p.category || l.category === U(p.category)) && (!p.packType || l.packType === U(p.packType)) && (!p.netWeight || kgOf(l.netWeight) === kgOf(p.netWeight)));
+      const hit = sel.some(l => cmpPriceHitsLine(l, p, c));
       if (!hit) continue;
       const z = U(p.size); if (!pr.has(z)) pr.set(z, []);
       const bx = boxesOfPrice(c, d, p);
@@ -10706,7 +10805,7 @@ document.addEventListener('keydown', e => {
 
 // current week number at the top, in Chinese (ISO week)
 // Kuai Tracking version: +1 with every change (shown in Settings)
-const APP_VERSION = 'V214';
+const APP_VERSION = 'V221';
 
 // ---------- Settings: delete one container (password) or all data ----------
 const shipSig = x => {
@@ -10828,6 +10927,48 @@ document.addEventListener('click', async e => {
 })();
 
 // ---------- Pallet Finder ----------
+/** Compact "NAME · Nbx" list from a { name: boxes } map. */
+const pfDimLine = (map, sortSize = false) => {
+  const e = Object.entries(map || {}).filter(([, n]) => n > 0);
+  if (!e.length) return '';
+  e.sort((a, b) => sortSize ? bySize(a[0], b[0]) : b[1] - a[1] || String(a[0]).localeCompare(String(b[0])));
+  return e.map(([name, n]) => `${esc(name)} · ${fmtBoxes(n)}`).join(' · ');
+};
+/** Grower block for Pallet Finder: 1 grower = name; multi = each grower with size/variety/label/pack. */
+function pfGrowerHTML(p) {
+  const byG = p.byGrower && typeof p.byGrower === 'object' ? p.byGrower : null;
+  const fromBy = Object.entries((p.by || {}).grower || {}).sort((a, b) => b[1] - a[1] || String(a[0]).localeCompare(String(b[0])));
+  if (byG && Object.keys(byG).length) {
+    const rows = Object.entries(byG).sort((a, b) => (b[1].boxes || 0) - (a[1].boxes || 0) || String(a[0]).localeCompare(String(b[0])));
+    if (rows.length === 1) {
+      const [name, g] = rows[0];
+      return `<span>Grower</span><b>${esc(name)}${g.boxes ? ` · ${fmtBoxes(g.boxes)}` : ''}</b>`;
+    }
+    const detail = rows.map(([name, g]) => {
+      const bits = [
+        pfDimLine(g.size, true) && `Size: ${pfDimLine(g.size, true)}`,
+        pfDimLine(g.variety) && `Variety: ${pfDimLine(g.variety)}`,
+        pfDimLine(g.label) && `Label: ${pfDimLine(g.label)}`,
+        pfDimLine(g.packType) && `Packing: ${pfDimLine(g.packType)}`,
+      ].filter(Boolean);
+      return `<div class="pf-grower"><b>${esc(name)}</b> · ${fmtBoxes(g.boxes || 0)}${bits.length ? `<small>${bits.join(' · ')}</small>` : ''}</div>`;
+    }).join('');
+    return `<span>Growers</span><b class="pf-growers">${rows.length} growers · ${fmtBoxes(p.boxes || 0)} boxes${detail}</b>`;
+  }
+  if (!fromBy.length) return `<span>Grower</span><b class="pf-no">No grower in Despacho</b>`;
+  if (fromBy.length === 1) {
+    return `<span>Grower</span><b>${esc(fromBy[0][0])} · ${fmtBoxes(fromBy[0][1])}</b>`;
+  }
+  // Multi growers without byGrower yet: list growers + shared pallet mix
+  const mix = [
+    pfDimLine((p.by || {}).size, true) && `Size: ${pfDimLine((p.by || {}).size, true)}`,
+    pfDimLine((p.by || {}).variety) && `Variety: ${pfDimLine((p.by || {}).variety)}`,
+    pfDimLine((p.by || {}).label) && `Label: ${pfDimLine((p.by || {}).label)}`,
+    pfDimLine((p.by || {}).packType) && `Packing: ${pfDimLine((p.by || {}).packType)}`,
+  ].filter(Boolean).join(' · ');
+  const list = fromBy.map(([name, n]) => `<div class="pf-grower"><b>${esc(name)}</b> · ${fmtBoxes(n)}</div>`).join('');
+  return `<span>Growers</span><b class="pf-growers">${fromBy.length} growers · ${fmtBoxes(p.boxes || 0)} boxes${list}${mix ? `<small class="pf-mix">Pallet mix (not split by grower yet): ${mix}</small>` : ''}</b>`;
+}
 function renderPallets() {
   const q = U($('#pfInput').value).replace(/\s+/g, '');
   const out = $('#pfResults');
@@ -10841,8 +10982,9 @@ function renderPallets() {
         <span>Cod Nave</span><b>${esc(c.vesselCode)} · ${esc(c.vesselName || '')}</b>
         <span>Client</span><b>${esc(c.client || '—')}</b>
         <span>Container</span><b>${esc(c.containerNo || (isAir(c) ? 'Air' : '—'))}</b>
-        <span>Fruit</span><b>${esc([p.species, p.variety, p.sizes.join(' / ')].filter(Boolean).join(' · '))} · ${fmtBoxes(p.boxes)} boxes</b>
+        <span>Fruit</span><b>${esc([p.species, p.variety, (p.sizes || []).join(' / ')].filter(Boolean).join(' · '))} · ${fmtBoxes(p.boxes)} boxes</b>
         <span>Label</span><b>${esc(p.label || '—')}</b>
+        ${pfGrowerHTML(p)}
         <span>ATA</span><b class="${isISO(c.ata) ? '' : 'pf-no'}">${isISO(c.ata) ? fmt(c.ata) : 'No ATA yet'}</b>
         <span>Sales Start</span><b class="${isISO(c.salesStart) ? '' : 'pf-no'}">${isISO(c.salesStart) ? fmt(c.salesStart) : 'Sales not started'}</b>
       </div></div>`).join('');

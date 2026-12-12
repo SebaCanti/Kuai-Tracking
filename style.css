@@ -702,7 +702,8 @@ body.drop-hover .layout, body.drop-hover .tabs, body.drop-hover .top, body.drop-
   appearance: none; border: 1px solid var(--sep); background: var(--field); color: var(--muted);
   font: 700 .68rem var(--f-ui); letter-spacing: .04em; padding: 2px 7px; margin: 0 1px; cursor: pointer;
 }
-.grid td.qcreq-cell .qcreq.on.yes { color: #0b2a17; background: rgba(60, 240, 141, .55); border-color: rgba(60, 240, 141, .8); }
+.grid td.qcreq-cell .qcreq.on.yes,
+.grid td.qcreq-cell .qcreq.on.sent { color: #0b2a17; background: rgba(60, 240, 141, .55); border-color: rgba(60, 240, 141, .8); }
 .grid td.qcreq-cell .qcreq.on.no { color: #2a1608; background: rgba(232, 163, 23, .55); border-color: rgba(232, 163, 23, .85); }
 .grid td.qc-cell { text-align: center; cursor: default; white-space: nowrap; }
 .grid td.qc-yes { cursor: pointer; }
@@ -1144,6 +1145,11 @@ body.phone .ssbox { display: inline-flex !important; }
 .pf-n { font: .95rem var(--f-data); margin-bottom: 6px; } .pf-n b { color: var(--teal); } .pf-n mark { background: var(--coral); color: var(--on-coral); }
 .pf-grid { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 4px 10px; font: .82rem var(--f-data); }
 .pf-grid span { color: var(--muted); } .pf-grid b { font-weight: 600; } .pf-grid .pf-no { color: var(--coral); }
+/* V221 · grower(s) under Pallet Finder */
+.pf-growers { display: flex; flex-direction: column; gap: 6px; font-weight: 600; }
+.pf-grower { font-weight: 600; line-height: 1.35; }
+.pf-grower small, .pf-mix { display: block; font-weight: 500; color: var(--muted); margin-top: 2px; }
+.pf-mix { font-style: italic; }
 textarea.notes { width: 100%; height: 100%; min-height: 60vh; resize: none; background: var(--field); border: 1px solid var(--sep); color: var(--ink); padding: 12px; font: .95rem/1.5 var(--f-data); }
 .grid td.copied, .pf-grid b.copied { background: var(--teal) !important; color: var(--on-accent) !important; }
 
@@ -2011,7 +2017,7 @@ body.tracy .tracy-brand {
   gap: .35em .55em;
 }
 body.tracy .tracy-brand .cn {
-  font: 700 clamp(1.15rem, 3.8vw, 1.55rem) / 1 var(--f-cn);
+  font: 800 clamp(1.6rem, 5vw, 2.4rem) / 1.05 var(--f-cn);
   letter-spacing: .08em;
   color: var(--coral);
 }
