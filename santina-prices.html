@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Santina prices · Kuai Tracking</title>
+<style>
+  :root { --bg:#0c1214; --card:#141c1f; --line:#243036; --text:#e7eef0; --muted:#8ea0a6; --teal:#2ec4b6; --gold:#f0c14a; --pink:#ff6b8a; --chip:#1c272b; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.45 "Segoe UI", system-ui, sans-serif; }
+  header { display:flex; align-items:baseline; gap:16px; padding:18px 22px 6px; }
+  header h1 { margin:0; font-size:20px; letter-spacing:.04em; }
+  header p { margin:0; color:var(--muted); font-size:13px; }
+  header a { margin-left:auto; color:var(--teal); text-decoration:none; font-size:13px; }
+  .filters { display:flex; flex-wrap:wrap; gap:14px 22px; padding:8px 22px 14px; }
+  .fg b { display:block; font-size:11px; letter-spacing:.08em; color:var(--muted); margin-bottom:6px; }
+  .chips { display:flex; flex-wrap:wrap; gap:6px; }
+  button.chip { border:1px solid var(--line); background:var(--chip); color:var(--text); border-radius:999px; padding:5px 11px; cursor:pointer; font:inherit; font-size:13px; }
+  button.chip.on { border-color:var(--teal); color:var(--teal); background:#16332f; }
+  button.chip.qilin.on { border-color:var(--gold); color:var(--gold); background:#332b12; }
+  button.chip.qidu.on { border-color:var(--pink); color:var(--pink); background:#3a1c24; }
+  main { padding:0 22px 28px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px 12px 8px; position:relative; }
+  canvas { width:100%; height:480px; display:block; }
+  #tip { position:absolute; display:none; pointer-events:none; background:#0c1214; border:1px solid var(--line); border-radius:8px; padding:8px 10px; font-size:12px; color:var(--text); }
+  .legend { display:flex; gap:16px; flex-wrap:wrap; padding:4px 8px 8px; font-size:13px; color:var(--muted); }
+  .swatch { display:inline-block; width:18px; height:3px; margin-right:6px; vertical-align:middle; }
+  .note { color:var(--muted); font-size:12px; margin:10px 4px 0; }
+  table { width:100%; border-collapse:collapse; margin-top:14px; font-size:13px; }
+  th, td { text-align:right; padding:6px 8px; border-bottom:1px solid var(--line); }
+  th:first-child, td:first-child { text-align:left; }
+  th { color:var(--muted); font-weight:600; }
+</style>
+</head>
+<body>
+<header>
+  <h1>SANTINA PRICES</h1>
+  <p id="meta"></p>
+  <a href="/">Back to Kuai Tracking</a>
+</header>
+<div class="filters">
+  <div class="fg"><b>LINES</b><div class="chips" id="lineChips"></div></div>
+  <div class="fg"><b>LABEL</b><div class="chips" id="labelChips"></div></div>
+  <div class="fg"><b>PACKING</b><div class="chips" id="packChips"></div></div>
+  <div class="fg"><b>SIZE</b><div class="chips" id="sizeChips"></div></div>
+  <div class="fg"><b>MARKET</b><div class="chips" id="marketChips"></div></div>
+</div>
+<main>
+  <div class="card">
+    <canvas id="chart"></canvas>
+    <div id="tip"></div>
+    <div class="legend" id="legend"></div>
+  </div>
+  <p class="note" id="note"></p>
+  <table id="table"></table>
+</main>
+<script>
+const DATA = {"market":[{"date":"2026-12-02","market":"Guangzhou","size":"2JD","price":325},{"date":"2026-12-02","market":"Guangzhou","size":"2JD","price":300},{"date":"2026-12-02","market":"Guangzhou","size":"2JD","price":330},{"date":"2026-12-02","market":"Guangzhou","size":"2JD","price":380},{"date":"2026-12-02","market":"Guangzhou","size":"2JD","price":320},{"date":"2026-12-02","market":"Guangzhou","size":"2JD","price":350},{"date":"2026-12-02","market":"Guangzhou","size":"2JD","price":425},{"date":"2026-12-03","market":"Guangzhou","size":"2JD","price":300},{"date":"2026-12-03","market":"Guangzhou","size":"2JD","price":360},{"date":"2026-12-03","market":"Guangzhou","size":"2JD","price":290},{"date":"2026-12-03","market":"Guangzhou","size":"2JD","price":300},{"date":"2026-12-03","market":"Guangzhou","size":"2JD","price":340},{"date":"2026-12-03","market":"Shanghai","size":"2JD","price":300},{"date":"2026-12-03","market":"Shanghai","size":"2J","price":330},{"date":"2026-12-03","market":"Shanghai","size":"2JD","price":325},{"date":"2026-12-04","market":"Shanghai","size":"2JD","price":370},{"date":"2026-12-04","market":"Shanghai","size":"2JD","price":320},{"date":"2026-12-04","market":"Shanghai","size":"2JD","price":305},{"date":"2026-12-04","market":"Shanghai","size":"2J","price":325},{"date":"2026-12-04","market":"Shanghai","size":"2JD","price":400},{"date":"2026-12-04","market":"Shanghai","size":"2JD","price":310},{"date":"2026-12-05","market":"Guangzhou","size":"2JD","price":300},{"date":"2026-12-05","market":"Guangzhou","size":"2JD","price":350},{"date":"2026-12-05","market":"Guangzhou","size":"2JD","price":345},{"date":"2026-12-05","market":"Guangzhou","size":"2JD","price":400},{"date":"2026-12-05","market":"Guangzhou","size":"2JD","price":380},{"date":"2026-12-05","market":"Shanghai","size":"2JD","price":345},{"date":"2026-12-05","market":"Shanghai","size":"2JD","price":320},{"date":"2026-12-06","market":"Guangzhou","size":"2JD","price":380},{"date":"2026-12-06","market":"Guangzhou","size":"2JD","price":400},{"date":"2026-12-06","market":"Guangzhou","size":"2JD","price":385},{"date":"2026-12-06","market":"Guangzhou","size":"2JD","price":340},{"date":"2026-12-06","market":"Shanghai","size":"2JD","price":310},{"date":"2026-12-06","market":"Shanghai","size":"2JD","price":320},{"date":"2026-12-06","market":"Shanghai","size":"2JD","price":350},{"date":"2026-12-07","market":"Shanghai","size":"2JD","price":395},{"date":"2026-12-07","market":"Shanghai","size":"2JD","price":350},{"date":"2026-12-08","market":"Guangzhou","size":"2JD","price":350},{"date":"2026-12-08","market":"Guangzhou","size":"2JD","price":370},{"date":"2026-12-08","market":"Guangzhou","size":"2JD","price":365},{"date":"2026-12-08","market":"Guangzhou","size":"2JD","price":335},{"date":"2026-12-08","market":"Shanghai","size":"2JD","price":350},{"date":"2026-12-08","market":"Shanghai","size":"2JD","price":385},{"date":"2026-12-09","market":"Guangzhou","size":"2JD","price":330},{"date":"2026-12-09","market":"Guangzhou","size":"2JD","price":330},{"date":"2026-12-09","market":"Guangzhou","size":"2JD","price":275},{"date":"2026-12-09","market":"Guangzhou","size":"2JD","price":370},{"date":"2026-12-09","market":"Guangzhou","size":"2JD","price":330},{"date":"2026-12-09","market":"Guangzhou","size":"2JD","price":340},{"date":"2026-12-09","market":"Guangzhou","size":"2JD","price":290},{"date":"2026-12-09","market":"Guangzhou","size":"2JD","price":340},{"date":"2026-12-09","market":"Guangzhou","size":"2JD","price":340},{"date":"2026-12-09","market":"Guangzhou","size":"2JD","price":360},{"date":"2026-12-09","market":"Guangzhou","size":"2JD","price":320},{"date":"2026-12-09","market":"Guangzhou","size":"2JD","price":290},{"date":"2026-12-09","market":"Guangzhou","size":"2JD","price":335},{"date":"2026-12-09","market":"Guangzhou","size":"2JD","price":350},{"date":"2026-12-09","market":"Guangzhou","size":"2JD","price":300},{"date":"2026-12-09","market":"Guangzhou","size":"2JD","price":320},{"date":"2026-12-09","market":"Guangzhou","size":"2JD","price":340},{"date":"2026-12-09","market":"Shanghai","size":"2JD","price":400},{"date":"2026-12-09","market":"Shanghai","size":"2JD","price":420},{"date":"2026-12-09","market":"Shanghai","size":"2JD","price":340},{"date":"2026-12-10","market":"Guangzhou","size":"2JD","price":340},{"date":"2026-12-10","market":"Guangzhou","size":"2JD","price":350},{"date":"2026-12-10","market":"Guangzhou","size":"2JD","price":350},{"date":"2026-12-10","market":"Guangzhou","size":"2JD","price":280},{"date":"2026-12-10","market":"Shanghai","size":"2JD","price":325},{"date":"2026-12-10","market":"Shanghai","size":"2JD","price":320},{"date":"2026-12-10","market":"Shanghai","size":"2JD","price":345},{"date":"2026-12-10","market":"Shanghai","size":"2JD","price":300},{"date":"2026-12-10","market":"Shanghai","size":"2JD","price":320},{"date":"2026-12-10","market":"Shanghai","size":"2JD","price":325},{"date":"2026-12-10","market":"Shanghai","size":"2JD","price":330},{"date":"2026-12-10","market":"Shanghai","size":"2JD","price":330},{"date":"2026-12-10","market":"Shanghai","size":"2JD","price":310},{"date":"2026-12-10","market":"Shanghai","size":"2J","price":320},{"date":"2026-12-10","market":"Shanghai","size":"2JD","price":320},{"date":"2026-12-10","market":"Shanghai","size":"2JD","price":370},{"date":"2026-12-10","market":"Shanghai","size":"2JD","price":330},{"date":"2026-12-10","market":"Shanghai","size":"2JD","price":325},{"date":"2026-12-11","market":"Guangzhou","size":"2JD","price":330},{"date":"2026-12-11","market":"Guangzhou","size":"2JD","price":310},{"date":"2026-12-11","market":"Guangzhou","size":"2JD","price":320},{"date":"2026-12-11","market":"Guangzhou","size":"2JD","price":250},{"date":"2026-12-11","market":"Guangzhou","size":"2JD","price":315},{"date":"2026-12-11","market":"Guangzhou","size":"2JD","price":350},{"date":"2026-12-11","market":"Guangzhou","size":"2JD","price":290},{"date":"2026-12-11","market":"Guangzhou","size":"2JD","price":320},{"date":"2026-12-11","market":"Guangzhou","size":"2JD","price":260},{"date":"2026-12-11","market":"Guangzhou","size":"2JD","price":345},{"date":"2026-12-11","market":"Guangzhou","size":"2JD","price":265},{"date":"2026-12-11","market":"Guangzhou","size":"2JD","price":350},{"date":"2026-12-11","market":"Guangzhou","size":"2JD","price":242.5},{"date":"2026-12-11","market":"Guangzhou","size":"2JD","price":310},{"date":"2026-12-11","market":"Guangzhou","size":"2JD","price":230},{"date":"2026-12-12","market":"Shanghai","size":"2JD","price":330},{"date":"2026-12-12","market":"Shanghai","size":"2JD","price":350},{"date":"2026-12-12","market":"Shanghai","size":"2JD","price":350},{"date":"2026-12-12","market":"Shanghai","size":"2JD","price":320},{"date":"2026-12-12","market":"Shanghai","size":"2JD","price":320},{"date":"2026-12-12","market":"Shanghai","size":"2JD","price":330},{"date":"2026-12-12","market":"Shanghai","size":"2JD","price":320},{"date":"2026-12-12","market":"Shanghai","size":"2JD","price":320},{"date":"2026-12-13","market":"Guangzhou","size":"2JD","price":215},{"date":"2026-12-13","market":"Guangzhou","size":"2JD","price":220},{"date":"2026-12-13","market":"Guangzhou","size":"2JD","price":225},{"date":"2026-12-13","market":"Shanghai","size":"2JD","price":320},{"date":"2026-12-13","market":"Shanghai","size":"2JD","price":350},{"date":"2026-12-13","market":"Shanghai","size":"2JD","price":340},{"date":"2026-12-13","market":"Shanghai","size":"2JD","price":315},{"date":"2026-12-13","market":"Shanghai","size":"2JD","price":340},{"date":"2026-12-13","market":"Shanghai","size":"2J","price":340},{"date":"2026-12-13","market":"Shanghai","size":"2JD","price":295},{"date":"2026-12-13","market":"Shanghai","size":"2J","price":325},{"date":"2026-12-14","market":"Guangzhou","size":"2JD","price":225},{"date":"2026-12-14","market":"Guangzhou","size":"2JD","price":310},{"date":"2026-12-14","market":"Guangzhou","size":"2JD","price":260},{"date":"2026-12-14","market":"Guangzhou","size":"2JD","price":310},{"date":"2026-12-14","market":"Guangzhou","size":"2JD","price":215},{"date":"2026-12-14","market":"Guangzhou","size":"2JD","price":300},{"date":"2026-12-14","market":"Guangzhou","size":"2JD","price":200},{"date":"2026-12-14","market":"Shanghai","size":"2JD","price":320},{"date":"2026-12-14","market":"Shanghai","size":"2JD","price":300},{"date":"2026-12-15","market":"Guangzhou","size":"2JD","price":260},{"date":"2026-12-15","market":"Guangzhou","size":"2JD","price":285},{"date":"2026-12-15","market":"Guangzhou","size":"2JD","price":285},{"date":"2026-12-15","market":"Shanghai","size":"2JD","price":280},{"date":"2026-12-15","market":"Shanghai","size":"2J","price":270},{"date":"2026-12-15","market":"Shanghai","size":"2JD","price":280},{"date":"2026-12-15","market":"Shanghai","size":"2JD","price":310},{"date":"2026-12-16","market":"Guangzhou","size":"2JD","price":250},{"date":"2026-12-16","market":"Guangzhou","size":"2JD","price":230},{"date":"2026-12-16","market":"Guangzhou","size":"2JD","price":210},{"date":"2026-12-16","market":"Guangzhou","size":"2JD","price":255},{"date":"2026-12-16","market":"Guangzhou","size":"2JD","price":195},{"date":"2026-12-16","market":"Guangzhou","size":"2JD","price":240},{"date":"2026-12-16","market":"Guangzhou","size":"2JD","price":250},{"date":"2026-12-16","market":"Guangzhou","size":"2JD","price":235},{"date":"2026-12-16","market":"Guangzhou","size":"2JD","price":245},{"date":"2026-12-16","market":"Guangzhou","size":"2JD","price":210},{"date":"2026-12-16","market":"Guangzhou","size":"2JD","price":240},{"date":"2026-12-16","market":"Guangzhou","size":"2JD","price":230},{"date":"2026-12-16","market":"Guangzhou","size":"2JD","price":230},{"date":"2026-12-16","market":"Guangzhou","size":"2JD","price":225},{"date":"2026-12-16","market":"Guangzhou","size":"2JD","price":220},{"date":"2026-12-16","market":"Guangzhou","size":"2JD","price":250},{"date":"2026-12-16","market":"Guangzhou","size":"2JD","price":235},{"date":"2026-12-16","market":"Shanghai","size":"2JD","price":260},{"date":"2026-12-16","market":"Shanghai","size":"2JD","price":260},{"date":"2026-12-16","market":"Shanghai","size":"2JD","price":250},{"date":"2026-12-16","market":"Shanghai","size":"2JD","price":280},{"date":"2026-12-16","market":"Shanghai","size":"2JD","price":270},{"date":"2026-12-16","market":"Shanghai","size":"2JD","price":270},{"date":"2026-12-16","market":"Shanghai","size":"2JD","price":240},{"date":"2026-12-16","market":"Shanghai","size":"2J","price":260},{"date":"2026-12-16","market":"Shanghai","size":"2JD","price":260},{"date":"2026-12-16","market":"Shanghai","size":"2JD","price":270},{"date":"2026-12-16","market":"Shanghai","size":"2JD","price":310},{"date":"2026-12-16","market":"Shanghai","size":"2JD","price":260},{"date":"2026-12-16","market":"Shanghai","size":"2JD","price":240},{"date":"2026-12-16","market":"Shanghai","size":"2JD","price":260},{"date":"2026-12-16","market":"Shanghai","size":"2JD","price":255},{"date":"2026-12-16","market":"Shanghai","size":"2JD","price":240},{"date":"2026-12-17","market":"Guangzhou","size":"2JD","price":200},{"date":"2026-12-17","market":"Guangzhou","size":"2JD","price":250},{"date":"2026-12-17","market":"Guangzhou","size":"2JD","price":240},{"date":"2026-12-17","market":"Guangzhou","size":"2JD","price":220},{"date":"2026-12-17","market":"Guangzhou","size":"2JD","price":165},{"date":"2026-12-17","market":"Guangzhou","size":"2JD","price":165},{"date":"2026-12-17","market":"Guangzhou","size":"2JD","price":230},{"date":"2026-12-17","market":"Guangzhou","size":"2JD","price":172.5},{"date":"2026-12-17","market":"Guangzhou","size":"2JD","price":230},{"date":"2026-12-17","market":"Guangzhou","size":"2JD","price":230},{"date":"2026-12-17","market":"Guangzhou","size":"2JD","price":240},{"date":"2026-12-17","market":"Guangzhou","size":"2JD","price":200},{"date":"2026-12-17","market":"Guangzhou","size":"2JD","price":220},{"date":"2026-12-17","market":"Guangzhou","size":"2JD","price":215},{"date":"2026-12-17","market":"Guangzhou","size":"2JD","price":200},{"date":"2026-12-17","market":"Shanghai","size":"2JD","price":250},{"date":"2026-12-17","market":"Shanghai","size":"2JD","price":255},{"date":"2026-12-17","market":"Shanghai","size":"2JD","price":240},{"date":"2026-12-17","market":"Shanghai","size":"2JD","price":250},{"date":"2026-12-17","market":"Shanghai","size":"2JD","price":230},{"date":"2026-12-17","market":"Shanghai","size":"2JD","price":280},{"date":"2026-12-17","market":"Shanghai","size":"2JD","price":265},{"date":"2026-12-17","market":"Shanghai","size":"2JD","price":230},{"date":"2026-12-17","market":"Shanghai","size":"2JD","price":235},{"date":"2026-12-17","market":"Shanghai","size":"2JD","price":235},{"date":"2026-12-17","market":"Shanghai","size":"2JD","price":240},{"date":"2026-12-17","market":"Shanghai","size":"2J","price":240},{"date":"2026-12-17","market":"Shanghai","size":"2JD","price":230},{"date":"2026-12-17","market":"Shanghai","size":"2JD","price":240}],"gesex":[{"date":"2026-12-17","market":"JIAXING","packing":"CARTÓN MALETA 5 KG","label":"Qilin","size":"2J","price":225},{"date":"2026-12-17","market":"GUANGZHOU","packing":"CARTÓN MALETA 5 KG","label":"Qilin","size":"2JD","price":200},{"date":"2026-12-17","market":"JIAXING","packing":"MALETA MARITIMO","label":"Qilin","size":"2JD","price":225},{"date":"2026-12-17","market":"GUANGZHOU","packing":"CARTÓN MALETA 5 KG","label":"Qilin","size":"2J","price":220},{"date":"2026-12-16","market":"GUANGZHOU","packing":"MALETA MARITIMO","label":"Qilin","size":"2JD","price":205},{"date":"2026-12-16","market":"GUANGZHOU","packing":"MALETA MARITIMO","label":"Qidu","size":"2JD","price":230},{"date":"2026-12-13","market":"GUANGZHOU","packing":"CARTÓN MALETA 5 KG","label":"Qilin","size":"2JD","price":210},{"date":"2026-12-13","market":"JIAXING","packing":"CARTÓN MALETA 5 KG","label":"Qilin","size":"2J","price":325},{"date":"2026-12-12","market":"SHANGHAI","packing":"CARTÓN MALETA 5 KG","label":"Qidu","size":"2J","price":347.5},{"date":"2026-12-12","market":"SHANGHAI","packing":"CARTÓN MALETA 5 KG","label":"Qidu","size":"2JD","price":347.5},{"date":"2026-12-12","market":"JIAXING","packing":"CARTÓN MALETA 5 KG","label":"Qilin","size":"2J","price":325},{"date":"2026-12-12","market":"JIAXING","packing":"CARTÓN MALETA 5 KG","label":"Qidu","size":"2JD","price":325},{"date":"2026-12-12","market":"JIAXING","packing":"CARTÓN MALETA 5 KG","label":"Qilin","size":"2JD","price":325},{"date":"2026-12-12","market":"GUANGZHOU","packing":"CARTÓN MALETA 5 KG","label":"Qidu","size":"2J","price":250},{"date":"2026-12-12","market":"GUANGZHOU","packing":"CARTÓN MALETA 5 KG","label":"Qidu","size":"2JD","price":270},{"date":"2026-12-12","market":"SHANGHAI","packing":"CARTÓN MALETA 5 KG","label":"Qidu","size":"2J","price":320},{"date":"2026-12-12","market":"SHANGHAI","packing":"CARTÓN MALETA 5 KG","label":"Qilin","size":"2J","price":330},{"date":"2026-12-12","market":"JIAXING","packing":"CARTÓN MALETA 5 KG","label":"Qidu","size":"2JD","price":295},{"date":"2026-12-12","market":"JIAXING","packing":"CARTÓN MALETA 5 KG","label":"Qilin","size":"2JD","price":310},{"date":"2026-12-11","market":"GUANGZHOU","packing":"CARTÓN MALETA 5 KG","label":"Qilin","size":"2JD","price":350},{"date":"2026-12-10","market":"SHANGHAI","packing":"CARTÓN MALETA 5 KG","label":"Qilin","size":"2JD","price":338},{"date":"2026-12-10","market":"GUANGZHOU","packing":"CARTÓN GRANEL 5 KG","label":"Qilin","size":"2JD","price":350},{"date":"2026-12-10","market":"JIAXING","packing":"CARTÓN MALETA 5 KG","label":"Qilin","size":"2JD","price":310},{"date":"2026-12-09","market":"GUANGZHOU","packing":"CARTÓN MALETA 5 KG","label":"Qidu","size":"2J","price":320},{"date":"2026-12-09","market":"GUANGZHOU","packing":"CARTÓN MALETA 5 KG","label":"Qilin","size":"2J","price":355},{"date":"2026-12-08","market":"GUANGZHOU","packing":"CARTÓN MALETA 5 KG","label":"Qilin","size":"2JD","price":360},{"date":"2026-12-07","market":"ZHENGZHOU","packing":"CARTÓN MALETA 5 KG","label":"Qidu","size":"2JD","price":200},{"date":"2026-12-06","market":"ZHENGZHOU","packing":"CARTÓN MALETA 5 KG","label":"Qidu","size":"2JD","price":240},{"date":"2026-12-05","market":"JIAXING","packing":"CARTÓN MALETA 5 KG","label":"Qidu","size":"2JD","price":345},{"date":"2026-12-05","market":"JIAXING","packing":"CARTÓN MALETA 5 KG","label":"Qilin","size":"2JD","price":345},{"date":"2026-12-05","market":"ZHENGZHOU","packing":"CARTÓN MALETA 5 KG","label":"Qidu","size":"2JD","price":280},{"date":"2026-12-04","market":"JIAXING","packing":"CARTÓN MALETA 5 KG","label":"Qidu","size":"2J","price":310},{"date":"2026-12-04","market":"JIAXING","packing":"CARTÓN MALETA 5 KG","label":"Qilin","size":"2J","price":310},{"date":"2026-12-04","market":"ZHENGZHOU","packing":"CARTÓN MALETA 5 KG","label":"Qidu","size":"2J","price":280},{"date":"2026-11-29","market":"SHANGHAI","packing":"MALETA MARITIMO","label":"Qilin","size":"2JD","price":510}]};
+const COLORS = { market:'#2ec4b6', Qilin:'#f0c14a', Qidu:'#ff6b8a' };
+const PACKS = [...new Set(DATA.gesex.map(r => r.packing))].sort();
+const CITIES = ['Shanghai','Guangzhou','Jiaxing','Zhengzhou'];
+const state = {
+  showMarket: true,
+  labels: new Set(['Qilin','Qidu']),
+  packs: new Set(PACKS.filter(p => /maleta/i.test(p))),
+  sizes: new Set(['2J','2JD']),
+  markets: new Set(),
+};
+const $ = id => document.getElementById(id);
+const cityName = s => {
+  const u = String(s || '').toUpperCase();
+  if (u === 'SHANGHAI') return 'Shanghai';
+  if (u === 'GUANGZHOU') return 'Guangzhou';
+  if (u === 'JIAXING') return 'Jiaxing';
+  if (u === 'ZHENGZHOU') return 'Zhengzhou';
+  return s;
+};
+const fmt = iso => { const m = String(iso).match(/(\d{4})-(\d{2})-(\d{2})/); return m ? m[3] + '-' + m[2] : iso; };
+function passMarket(r) {
+  if (state.markets.size && !state.markets.has(r.market)) return false;
+  if (state.sizes.size && !state.sizes.has(r.size)) return false;
+  return true;
+}
+function passGesex(r) {
+  if (!state.labels.has(r.label)) return false;
+  if (state.packs.size && !state.packs.has(r.packing)) return false;
+  if (state.sizes.size && !state.sizes.has(r.size)) return false;
+  if (state.markets.size && !state.markets.has(cityName(r.market))) return false;
+  return true;
+}
+function avgByDate(rows) {
+  const map = new Map();
+  for (const r of rows) {
+    if (!map.has(r.date)) map.set(r.date, []);
+    map.get(r.date).push(r.price);
+  }
+  return [...map.entries()].map(([date, arr]) => ({
+    date,
+    avg: Math.round((arr.reduce((a, b) => a + b, 0) / arr.length) * 10) / 10,
+    n: arr.length,
+  })).sort((a, b) => a.date.localeCompare(b.date));
+}
+function model() {
+  const market = state.showMarket ? avgByDate(DATA.market.filter(passMarket)) : [];
+  const qilin = avgByDate(DATA.gesex.filter(r => r.label === 'Qilin' && passGesex(r)));
+  const qidu = avgByDate(DATA.gesex.filter(r => r.label === 'Qidu' && passGesex(r)));
+  const dates = [...new Set([...market, ...qilin, ...qidu].map(p => p.date))].sort();
+  const align = pts => { const by = new Map(pts.map(p => [p.date, p])); return dates.map(d => by.get(d) || { date: d, avg: null, n: 0 }); };
+  const series = [];
+  if (state.showMarket) series.push({ name:'Market average', color:COLORS.market, points:align(market) });
+  if (state.labels.has('Qilin')) series.push({ name:'Qilin', color:COLORS.Qilin, points:align(qilin) });
+  if (state.labels.has('Qidu')) series.push({ name:'Qidu', color:COLORS.Qidu, points:align(qidu) });
+  return { dates, series };
+}
+function chip(label, on, cls) {
+  return '<button type="button" class="chip ' + (cls || '') + (on ? ' on' : '') + '">' + label + '</button>';
+}
+function renderFilters() {
+  $('lineChips').innerHTML = chip('Market average', state.showMarket);
+  $('lineChips').firstChild.onclick = () => { state.showMarket = !state.showMarket; draw(); };
+  const labels = ['Qilin','Qidu'];
+  $('labelChips').innerHTML = labels.map(l => chip(l, state.labels.has(l), l.toLowerCase())).join('');
+  [...$('labelChips').children].forEach((btn, i) => btn.onclick = () => {
+    const l = labels[i];
+    if (state.labels.has(l)) state.labels.delete(l); else state.labels.add(l);
+    draw();
+  });
+  $('packChips').innerHTML = chip('All', !state.packs.size) + PACKS.map(p => chip(p, state.packs.has(p))).join('');
+  [...$('packChips').children].forEach((btn, i) => btn.onclick = () => {
+    if (i === 0) state.packs.clear();
+    else {
+      const p = PACKS[i - 1];
+      if (state.packs.has(p)) state.packs.delete(p); else state.packs.add(p);
+    }
+    draw();
+  });
+  const sizes = ['2J','2JD'];
+  $('sizeChips').innerHTML = sizes.map(s => chip(s, state.sizes.has(s))).join('');
+  [...$('sizeChips').children].forEach((btn, i) => btn.onclick = () => {
+    const s = sizes[i];
+    if (state.sizes.has(s)) state.sizes.delete(s); else state.sizes.add(s);
+    draw();
+  });
+  $('marketChips').innerHTML = chip('All', !state.markets.size) + CITIES.map(c => chip(c, state.markets.has(c))).join('');
+  [...$('marketChips').children].forEach((btn, i) => btn.onclick = () => {
+    if (i === 0) state.markets.clear();
+    else {
+      const c = CITIES[i - 1];
+      if (state.markets.has(c)) state.markets.delete(c); else state.markets.add(c);
+    }
+    draw();
+  });
+}
+function draw() {
+  renderFilters();
+  const m = model();
+  const canvas = $('chart');
+  const wrap = canvas.parentElement;
+  const width = Math.max(720, wrap.clientWidth - 24);
+  const height = 480;
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(width * dpr);
+  canvas.height = Math.round(height * dpr);
+  canvas.style.width = width + 'px';
+  canvas.style.height = height + 'px';
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+  const pad = { l: 62, r: 16, t: 16, b: 46 };
+  const plotW = width - pad.l - pad.r;
+  const plotH = height - pad.t - pad.b;
+  const vals = m.series.flatMap(s => s.points.map(p => p.avg).filter(v => v != null));
+  ctx.fillStyle = '#8ea0a6';
+  ctx.font = '12px Segoe UI, sans-serif';
+  if (!m.dates.length || !vals.length) {
+    ctx.fillText('No prices for this filter.', pad.l, pad.t + 24);
+    $('legend').innerHTML = '';
+    $('table').innerHTML = '';
+    $('note').textContent = 'Market line uses Market price.xlsx. Qilin and Qidu use Prices (Chile Office).';
+    canvas._hit = null;
+    return;
+  }
+  let min = Math.min(...vals), max = Math.max(...vals);
+  const span = Math.max(20, max - min);
+  min = Math.max(0, min - span * 0.1);
+  max = max + span * 0.1;
+  const xAt = i => pad.l + (m.dates.length === 1 ? plotW / 2 : (i / (m.dates.length - 1)) * plotW);
+  const yAt = v => pad.t + (1 - (v - min) / (max - min)) * plotH;
+  ctx.strokeStyle = '#243036';
+  ctx.lineWidth = 1;
+  ctx.textAlign = 'right';
+  for (let i = 0; i <= 4; i++) {
+    const v = min + (max - min) * (i / 4);
+    const y = yAt(v);
+    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(width - pad.r, y); ctx.stroke();
+    ctx.fillText(String(Math.round(v)), pad.l - 8, y + 4);
+  }
+  ctx.textAlign = 'center';
+  m.dates.forEach((d, i) => ctx.fillText(fmt(d), xAt(i), height - 16));
+  ctx.save();
+  ctx.translate(16, pad.t + plotH / 2);
+  ctx.rotate(-Math.PI / 2);
+  ctx.fillText('Price (RMB)', 0, 0);
+  ctx.restore();
+  ctx.fillText('Date', pad.l + plotW / 2, height - 2);
+  for (const s of m.series) {
+    ctx.strokeStyle = s.color;
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    let pen = false;
+    s.points.forEach((p, i) => {
+      if (p.avg == null) { pen = false; return; }
+      const x = xAt(i), y = yAt(p.avg);
+      if (!pen) { ctx.moveTo(x, y); pen = true; } else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.fillStyle = s.color;
+    s.points.forEach((p, i) => {
+      if (p.avg == null) return;
+      ctx.beginPath(); ctx.arc(xAt(i), yAt(p.avg), 3.4, 0, Math.PI * 2); ctx.fill();
+    });
+  }
+  canvas._hit = { dates: m.dates, series: m.series, xAt, pad };
+  $('legend').innerHTML = m.series.map(s => {
+    const last = [...s.points].reverse().find(p => p.avg != null);
+    const txt = last ? s.name + ' · ' + fmt(last.date) + ' ' + last.avg + ' RMB' : s.name;
+    return '<span><i class="swatch" style="background:' + s.color + '"></i>' + txt + '</span>';
+  }).join('');
+  const nM = DATA.market.filter(passMarket).length;
+  const nQ = DATA.gesex.filter(r => r.label === 'Qilin' && passGesex(r)).length;
+  const nD = DATA.gesex.filter(r => r.label === 'Qidu' && passGesex(r)).length;
+  const packTxt = state.packs.size ? [...state.packs].join(', ') : 'all packings';
+  $('note').textContent =
+    'Market average: Market price.xlsx · Guangzhou and Shanghai · Ocean · Chile · Santina · 2*2.5kg · ' + nM + ' quotes. ' +
+    'Qilin (' + nQ + ') and Qidu (' + nD + '): Prices (Chile Office) 18-12-2026 · Cherries · Santina · packing ' + packTxt + '. ' +
+    'Each point is the average RMB of that date. A range in the file (320-330) uses the midpoint. The number in the table is how many prices were averaged.';
+  const head = '<tr><th>Date</th>' + m.series.map(s => '<th>' + s.name + '</th>').join('') + '</tr>';
+  $('table').innerHTML = head + m.dates.map((d, i) => '<tr><td>' + fmt(d) + '-2026</td>' + m.series.map(s => {
+    const p = s.points[i];
+    return '<td>' + (p && p.avg != null ? p.avg + ' <span style="color:#8ea0a6">(' + p.n + ')</span>' : '—') + '</td>';
+  }).join('') + '</tr>').join('');
+}
+$('chart').addEventListener('mousemove', e => {
+  const canvas = $('chart');
+  const hit = canvas._hit;
+  const tip = $('tip');
+  if (!hit) { tip.style.display = 'none'; return; }
+  const rect = canvas.getBoundingClientRect();
+  const x = e.clientX - rect.left;
+  let best = 0, bestD = Infinity;
+  hit.dates.forEach((_, i) => { const d = Math.abs(hit.xAt(i) - x); if (d < bestD) { bestD = d; best = i; } });
+  if (bestD > 36) { tip.style.display = 'none'; return; }
+  const lines = hit.series.map(s => {
+    const p = s.points[best];
+    return p && p.avg != null ? s.name + ' ' + p.avg + ' RMB (' + p.n + ')' : '';
+  }).filter(Boolean);
+  tip.style.display = 'block';
+  tip.style.left = Math.min(rect.width - 180, Math.max(8, x + 12)) + 'px';
+  tip.style.top = '12px';
+  tip.innerHTML = '<b>' + fmt(hit.dates[best]) + '-2026</b><br>' + lines.join('<br>');
+});
+$('chart').addEventListener('mouseleave', () => { $('tip').style.display = 'none'; });
+$('meta').textContent = DATA.market.length + ' market quotes · ' + DATA.gesex.length + ' Qilin/Qidu sales · 02-12-2026 to 17-12-2026';
+window.addEventListener('resize', draw);
+draw();
+</script>
+</body>
+</html>
