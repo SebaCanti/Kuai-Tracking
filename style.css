@@ -572,7 +572,8 @@ body.viewer main { padding-right: 12px; }
 .fp-item:hover { background: #29e0c414; }
 .fpop input[type=checkbox] { accent-color: var(--teal); }
 .fp-list { max-height: 260px; overflow-y: auto; display: flex; flex-direction: column; }
-.fp-foot { display: flex; justify-content: space-between; gap: 8px; border-top: 1px solid var(--line); padding-top: 8px; }
+.fp-foot { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; border-top: 1px solid var(--line); padding-top: 8px; }
+.fp-foot [data-act="askprices"] { margin-right: auto; }
 .tfoot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; padding: 8px 2px 0; }
 .tf-num { display: flex; align-items: baseline; gap: 8px; }
 .tf-num b { font: 600 1.6rem var(--f-data); color: var(--teal); line-height: 1; }
@@ -813,7 +814,9 @@ body.drop-hover .layout, body.drop-hover .tabs, body.drop-hover .top, body.drop-
   padding: 8px; font: .82rem var(--f-data); line-height: 1.35;
 }
 .op-shot-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.op-shot-preview { max-height: 180px; overflow: auto; }
+.op-shot-preview { max-height: 220px; overflow: auto; }
+.op-shot-packask { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.op-shot-packsel { min-width: 160px; max-width: 100%; }
 .op-shot-t { width: 100%; border-collapse: collapse; font: .75rem var(--f-data); }
 .op-shot-t th, .op-shot-t td { padding: 4px 6px; border-bottom: 1px solid var(--line); text-align: left; }
 .op-shot-t .num { text-align: right; font-variant-numeric: tabular-nums; }
@@ -1145,11 +1148,13 @@ body.phone .ssbox { display: inline-flex !important; }
 .pf-n { font: .95rem var(--f-data); margin-bottom: 6px; } .pf-n b { color: var(--teal); } .pf-n mark { background: var(--coral); color: var(--on-coral); }
 .pf-grid { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 4px 10px; font: .82rem var(--f-data); }
 .pf-grid span { color: var(--muted); } .pf-grid b { font-weight: 600; } .pf-grid .pf-no { color: var(--coral); }
-/* V221 · grower(s) under Pallet Finder */
-.pf-growers { display: flex; flex-direction: column; gap: 6px; font-weight: 600; }
+/* V221/V222 · grower(s) under Pallet Finder — column of Size / Variety / Label / Packing */
+.pf-growers { display: flex; flex-direction: column; gap: 10px; font-weight: 600; }
 .pf-grower { font-weight: 600; line-height: 1.35; }
-.pf-grower small, .pf-mix { display: block; font-weight: 500; color: var(--muted); margin-top: 2px; }
-.pf-mix { font-style: italic; }
+.pf-grower-h { font-weight: 700; }
+.pf-dims { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; font-weight: 500; color: var(--muted); }
+.pf-dims div { font-weight: 500; }
+.pf-mix { display: block; font-weight: 500; color: var(--muted); font-style: italic; margin-top: 4px; }
 textarea.notes { width: 100%; height: 100%; min-height: 60vh; resize: none; background: var(--field); border: 1px solid var(--sep); color: var(--ink); padding: 12px; font: .95rem/1.5 var(--f-data); }
 .grid td.copied, .pf-grid b.copied { background: var(--teal) !important; color: var(--on-accent) !important; }
 
@@ -1270,6 +1275,50 @@ body.phone .pg-wrap { flex-shrink: 0; overflow: visible; }
 .cf .chips { max-height: 260px; overflow-y: auto; min-height: 0; flex: 1 1 auto; }
 .cf .chip.nocol { border-style: dashed; color: var(--coral); }
 .cmp-low { margin: 0 12px; color: #ff5a5a; font: 600 .8rem var(--f-ui); }
+/* V226 · Opening Prices: price without Boxes sold */
+.opbox .op-alert {
+  position: absolute; inset: 0; z-index: 20;
+  display: flex; align-items: center; justify-content: center;
+  background: #1a0505cc; padding: 16px;
+}
+.opbox .op-alert[hidden] { display: none !important; }
+.opbox .op-alert-card {
+  max-width: 420px; width: 100%;
+  background: #3a1010; border: 2px solid #ff4d4d; border-radius: 10px;
+  color: #ffe8e8; padding: 18px 20px; box-shadow: 0 16px 48px #000a;
+  white-space: pre-wrap; font: .9rem var(--f-ui);
+}
+.opbox .op-alert-card b { display: block; color: #ff6b6b; font-size: 1.05rem; margin-bottom: 8px; letter-spacing: .04em; text-transform: uppercase; }
+.opbox .op-alert-card p { margin: 0 0 14px; line-height: 1.45; }
+.opbox .op-alert-card .btn { width: 100%; }
+.opbox.wide.op-boxes { position: relative; }
+/* V226 · Comparison price click panel + LOF-vs-LOF orange */
+.cg-t td.p.has-price { cursor: pointer; }
+.cg-t td.p.low-lof { box-shadow: inset 0 0 0 1px #e08c2888; }
+.cg-t td.p.low-lof small { color: #5a3200; }
+.cg-t td.p.fc.low { box-shadow: inset 0 0 0 1px #ff5a5a88; }
+#cmpPricePops { position: fixed; inset: 0; z-index: 60; pointer-events: none; }
+.cmp-price-pop {
+  position: fixed; z-index: 61; overflow: auto; pointer-events: auto;
+  background: var(--pop); border: 2px solid var(--teal); border-radius: 10px;
+  box-shadow: 0 16px 48px #000c; padding: 0;
+  max-width: calc(100vw - 16px);
+}
+.cmp-price-card { padding: 14px 16px 16px; font: .85rem var(--f-ui); color: var(--ink); }
+.cmp-price-card .x { position: absolute; top: 8px; right: 10px; }
+.cmp-price-card { position: relative; }
+.cmp-price-card h3 { margin: 0 28px 4px 0; font: 700 1rem var(--f-data); }
+.cmp-price-card h4 { margin: 14px 0 6px; font: 700 .72rem var(--f-ui); letter-spacing: .06em; text-transform: uppercase; color: var(--sub-ink); }
+.cmp-price-card p { margin: 6px 0; }
+.cmp-price-peers { margin: 0; padding-left: 18px; }
+.cmp-price-peers li { margin: 4px 0; }
+.cmp-price-rank { margin: 0; padding-left: 22px; }
+.cmp-price-rank li.me { font-weight: 700; color: var(--teal); }
+.cmp-price-days { width: 100%; border-collapse: collapse; font: .78rem var(--f-data); }
+.cmp-price-days th, .cmp-price-days td { border-bottom: 1px solid var(--line); padding: 4px 6px; text-align: left; }
+.cmp-price-days .num { text-align: right; font-variant-numeric: tabular-nums; }
+.cmp-flag-red { color: #ff6b6b; font-weight: 700; }
+.cmp-flag-orange { color: #e8a317; font-weight: 700; }
 .cg-wrap { overflow: auto; margin: 0 12px 14px; border: 1px solid var(--sep); flex: 1; min-height: 320px; }
 table.cg-t { border-collapse: collapse; font: .92rem var(--f-data); white-space: nowrap; }
 .cg-t th, .cg-t td { border: 1px solid var(--line); padding: 7px 12px; }
