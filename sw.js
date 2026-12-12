@@ -1,6 +1,6 @@
 // Kuai Tracking service worker (view link / PWA).
 // Network-first for HTML/JS/CSS so GitHub Pages updates are not stuck on Mac/phone.
-const CACHE = 'kuai-tracking-v96';
+const CACHE = 'kuai-tracking-v274';
 const SHELL = ['./', 'icon.svg', 'manifest.json', 'img/gesex.png', 'img/fruitcolor.jpg'];
 
 self.addEventListener('install', e => {

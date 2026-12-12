@@ -3,6 +3,78 @@ const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
+// V249 · Never jump scroll to top on button click / re-render (keep the same view)
+function kuaiScrollPath(el) {
+  if (!el || el === document.documentElement || el === document.body) return '__doc__';
+  if (el.id) return '#' + CSS.escape(el.id);
+  const bits = [];
+  let n = el;
+  for (let depth = 0; n && n.nodeType === 1 && depth < 12; depth++) {
+    if (n.id) { bits.unshift('#' + CSS.escape(n.id)); break; }
+    let bit = n.tagName.toLowerCase();
+    const cls = [...(n.classList || [])].filter(c => c && !/^(on|open|drag|has-file|loaded|hit|sel|editing|flash|pinned|active|ok|bad)$/i.test(c)).slice(0, 2);
+    for (const c of cls) bit += '.' + CSS.escape(c);
+    const p = n.parentElement;
+    if (p) {
+      const kids = [...p.children];
+      const idx = kids.indexOf(n);
+      if (idx >= 0 && kids.length > 1) bit += `:nth-child(${idx + 1})`;
+    }
+    bits.unshift(bit);
+    n = n.parentElement;
+  }
+  return bits.join('>');
+}
+function kuaiCaptureScroll() {
+  const out = [];
+  const seen = new Set();
+  const add = el => {
+    if (!el || seen.has(el)) return;
+    if (!(el.scrollTop || el.scrollLeft)) return;
+    seen.add(el);
+    out.push({ path: kuaiScrollPath(el), top: el.scrollTop, left: el.scrollLeft });
+  };
+  try { document.querySelectorAll('*').forEach(add); } catch { /* ignore */ }
+  add(document.scrollingElement);
+  return out;
+}
+/** Restore only when a re-render reset scroll to ~0 (does not fight intentional scrollIntoView). */
+function kuaiRestoreScroll(snap) {
+  if (!snap?.length) return;
+  const apply = () => {
+    for (const s of snap) {
+      let el = null;
+      try { el = s.path === '__doc__' ? document.scrollingElement : document.querySelector(s.path); } catch { el = null; }
+      if (!el) continue;
+      if (s.top > 0 && el.scrollTop <= 1) el.scrollTop = s.top;
+      if (s.left > 0 && el.scrollLeft <= 1) el.scrollLeft = s.left;
+    }
+  };
+  apply();
+  requestAnimationFrame(apply);
+}
+function withKuaiScroll(fn) {
+  const snap = kuaiCaptureScroll();
+  let result;
+  try { result = fn(); }
+  catch (err) { kuaiRestoreScroll(snap); throw err; }
+  if (result && typeof result.then === 'function') return result.finally(() => kuaiRestoreScroll(snap));
+  kuaiRestoreScroll(snap);
+  return result;
+}
+function kuaiWrapRender(fn) {
+  return function kuaiScrollWrapped(...args) {
+    return withKuaiScroll(() => fn.apply(this, args));
+  };
+}
+/** Capture before handlers; restore after if DOM re-render wiped scroll. */
+function kuaiArmScrollGuard() {
+  const snap = kuaiCaptureScroll();
+  if (!snap.length) return;
+  queueMicrotask(() => kuaiRestoreScroll(snap));
+  requestAnimationFrame(() => kuaiRestoreScroll(snap));
+}
+
 const state = {
   containers: [], daily: [], lastSave: null,
   q: '', chip: 'all', species: null, sort: { key: '_ataeta', dir: 1 }, open: new Set(),
@@ -64,32 +136,45 @@ const fmtBoxes = n => Math.round(n).toLocaleString('en-US');
 
 async function api(path, opts = {}) {
   const timeoutMs = opts.timeoutMs;
-  const { timeoutMs: _drop, ...fetchOpts } = opts;
-  let timer;
-  const ctrl = timeoutMs ? new AbortController() : null;
-  if (ctrl) {
-    if (fetchOpts.signal) {
-      fetchOpts.signal.addEventListener('abort', () => ctrl.abort(), { once: true });
+  const retries = Number(opts.retries) || 0;
+  const { timeoutMs: _t, retries: _r, signal: userSignal, ...rest } = opts;
+  let lastErr;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    let timer;
+    const fetchOpts = { ...rest };
+    const ctrl = timeoutMs ? new AbortController() : null;
+    if (ctrl) {
+      if (userSignal) {
+        if (userSignal.aborted) ctrl.abort();
+        else userSignal.addEventListener('abort', () => ctrl.abort(), { once: true });
+      }
+      fetchOpts.signal = ctrl.signal;
+      timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    } else if (userSignal) {
+      fetchOpts.signal = userSignal;
     }
-    fetchOpts.signal = ctrl.signal;
-    timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(path, fetchOpts);
+      if (timer) clearTimeout(timer);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const localEditor = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
+        if (res.status === 409 && localEditor && typeof showEditorKick === 'function') showEditorKick(data);
+        throw new Error(data.error || `Error ${res.status}`);
+      }
+      return data;
+    } catch (e) {
+      if (timer) clearTimeout(timer);
+      if (e && e.name === 'AbortError') lastErr = new Error('Server took too long. Retry — or open Start Kuai Tracking.');
+      else if (/Failed to fetch|NetworkError|Load failed|Network request failed/i.test(String(e && e.message || e))) {
+        lastErr = new Error('Server is not running yet. Open "Start Kuai Tracking" (or wait a few seconds after login).');
+      } else lastErr = e instanceof Error ? e : new Error(String(e));
+      const retryable = /not running yet|took too long/i.test(lastErr.message || '');
+      if (!retryable || attempt >= retries) throw lastErr;
+      await new Promise(r => setTimeout(r, 1000 + attempt * 400));
+    }
   }
-  let res;
-  try {
-    res = await fetch(path, fetchOpts);
-  } catch (e) {
-    if (timer) clearTimeout(timer);
-    if (e && e.name === 'AbortError') throw new Error('Server took too long. Retry — or open Start Kuai Tracking.');
-    throw e;
-  }
-  if (timer) clearTimeout(timer);
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const localEditor = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
-    if (res.status === 409 && localEditor && typeof showEditorKick === 'function') showEditorKick(data);
-    throw new Error(data.error || `Error ${res.status}`);
-  }
-  return data;
+  throw lastErr || new Error('Request failed');
 }
 
 // strong alert that stays until closed
@@ -159,6 +244,44 @@ document.addEventListener('click', async e => {
     e.preventDefault();
     e.stopPropagation();
     startThermoDownload(thermoBtn.dataset.thermo, thermoBtn.dataset.vessel, thermoBtn.dataset.transport);
+    return;
+  }
+  // Client tip tabs: Containers (sea) ↔ Aéreos
+  const cliTipTab = e.target.closest('[data-cli-tip-tr]');
+  if (cliTipTab && $('#pgTip')?.contains(cliTipTab)) {
+    e.preventDefault();
+    e.stopPropagation();
+    const tip = $('#pgTip');
+    const body = tip?.querySelector('.adj-cli-tip');
+    const client = body?.dataset.cliTipClient;
+    if (client) {
+      showClientManifestTip(null, client, {
+        scope: body.dataset.cliTipScope || 'all',
+        transport: cliTipTab.dataset.cliTipTr || 'sea',
+        keepPos: true,
+      });
+    }
+    return;
+  }
+  // Client name → manifesto totals (all vessels) · Program + Load Allocation
+  const pgCli = e.target.closest('[data-pgclient]');
+  if (pgCli) {
+    e.preventDefault();
+    e.stopPropagation();
+    showClientManifestTip(pgCli, pgCli.dataset.pgclient, {
+      scope: pgCli.dataset.pgclientscope || 'cherry',
+      transport: 'sea',
+    });
+    return;
+  }
+  const adjCli = e.target.closest('[data-adjclient]');
+  if (adjCli) {
+    e.preventDefault();
+    e.stopPropagation();
+    showClientManifestTip(adjCli, adjCli.dataset.adjclient, {
+      scope: adjCli.dataset.adjclientscope || 'all',
+      transport: 'sea',
+    });
     return;
   }
   // Cherry Program week cell: click to show Cod Nave (no hover)
@@ -418,7 +541,7 @@ function openFilter(th, table, key, title, items, getter) {
     <input class="fp-search" type="search" placeholder="Search values…">
     <label class="fp-all"><input type="checkbox" data-act="all"> <span>Select all</span></label>
     <div class="fp-list">${values.map(v => `<label class="fp-item"><input type="checkbox" value="${esc(v)}" ${!cur || cur.has(v) ? 'checked' : ''}> <span>${esc(v)}</span><i>${counts.get(v)}</i></label>`).join('')}</div>
-    <div class="fp-foot"><button data-act="clear" class="btn ghost">Clear filter</button><button data-act="ok" class="btn hot">OK</button></div>`;
+    <div class="fp-foot">${table === 'c' && key === 'openingPrices' ? '<button data-act="askprices" class="btn hot" type="button">Ask Prices</button>' : ''}<button data-act="clear" class="btn ghost">Clear filter</button><button data-act="ok" class="btn hot">OK</button></div>`;
   document.body.appendChild(fpop);
   const r = th.getBoundingClientRect();
   fpop.style.top = Math.min(r.bottom + 4, innerHeight - fpop.offsetHeight - 8) + 'px';
@@ -448,6 +571,7 @@ function openFilter(th, table, key, title, items, getter) {
   });
   fpop.addEventListener('click', e => {
     const act = e.target.closest('[data-act]')?.dataset.act;
+    if (act === 'askprices') { e.preventDefault(); e.stopPropagation(); copyAskPricesMessages(); return; }
     if (act === 'ok') apply();
     if (act === 'close' || act === 'ok') closeFilter();
     if (act === 'clear') { filters[key] = null; closeFilter(); table === 'c' ? renderContainers() : table === 't' ? renderTotal() : renderDaily(); }
@@ -540,6 +664,56 @@ function renderContainers() {
 
 // Fruit Color or LOF / LOF - SUBCLIENT (same China office for Tracking styling)
 const isFruitColor = c => /fruit\s*colou?r/i.test(c.client || '') || /^LOF\b/i.test(String(c.client || '').trim());
+/** Tint text for Opening Prices cell: opens today → ASK OPENING; earlier + still selling → ASK FOLLOW UP. */
+function pricesAskDue(c) {
+  const today = todayISO(), noToday = !pricesFor(c, today);
+  if (noToday && c.salesStart === today) return 'ASK OPENING PRICES';
+  if (noToday && isISO(c.salesStart) && c.salesStart < today && !c.salesEnd) return 'ASK FOLLOW UP PRICES';
+  return '';
+}
+/** Visible Tracking rows that need prices asked (same set as the blinking cells). */
+function containersNeedingAskPrices() {
+  const terms = state.q.toUpperCase().split(/\s+/).filter(Boolean);
+  const chipFn = (CHIPS.find(x => x[0] === state.chip) || [])[2] || (() => true);
+  return state.containers
+    .map(c => ({ c, s: stateOf(c) }))
+    .filter(x => (!state.species || speciesOf(x.c) === state.species)
+      && (!terms.length || matches(x.c, terms))
+      && (!state.ssDay || x.c.salesStart === state.ssDay)
+      && passes(state.cf, k => cVal(x.c, x.s, k))
+      && chipFn(x.s)
+      && pricesAskDue(x.c))
+    .map(x => x.c);
+}
+/** Clipboard text: one Hello… message per client, all their CONTAINER/AWB needing prices. */
+function askPricesClipboardText(list) {
+  const byClient = new Map();
+  for (const c of list) {
+    const client = String(c.client || '').trim() || 'Client';
+    const id = String(c.containerNo || '').trim() || (c.vesselCode ? `Cod ${c.vesselCode}` : '');
+    if (!id) continue;
+    if (!byClient.has(client)) byClient.set(client, []);
+    const arr = byClient.get(client);
+    if (!arr.includes(id)) arr.push(id);
+  }
+  return [...byClient.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0], undefined, { sensitivity: 'base' }))
+    .map(([client, ids]) => {
+      ids.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+      return `Hello ${client} team, please let us know your prices and movements of today for: ${ids.join(', ')}.`;
+    })
+    .join('\n\n');
+}
+async function copyAskPricesMessages() {
+  const list = containersNeedingAskPrices();
+  if (!list.length) { toast('No rows with ASK OPENING PRICES or ASK FOLLOW UP PRICES.', true); return; }
+  const text = askPricesClipboardText(list);
+  if (!text) { toast('No CONTAINER / AWB to include.', true); return; }
+  const clients = new Set(list.map(c => String(c.client || '').trim() || 'Client')).size;
+  const ok = await copyText(text);
+  if (ok) toast(`Ask Prices copied · ${clients} client${clients === 1 ? '' : 's'} · ${list.length} cargo${list.length === 1 ? '' : 's'}.`);
+  else toast('Could not copy to clipboard.', true);
+}
 const normQcReq = raw => {
   const s = String(raw ?? '').trim();
   if (/^yes$/i.test(s)) return 'Yes';
@@ -551,9 +725,7 @@ function cellHTML(c, s, col, terms) {
   if (col.k === 'etaDiff') { const d = etaDiff(c); return `<td data-k="etaDiff" class="${d === null ? '' : d > 0 ? 'late' : d < 0 ? 'early' : 'ontime'}">${esc(etaDiffText(c))}</td>`; }
   if (col.k === 'openingPrices') {
     const first = firstPrices(c);
-    const today = todayISO(), noToday = !pricesFor(c, today);
-    // reminders: opens today -> ask opening prices; opened before and still selling (no Sales End) -> ask follow up prices
-    const due = noToday && c.salesStart === today ? 'ASK OPENING PRICES' : noToday && isISO(c.salesStart) && c.salesStart < today && !c.salesEnd ? 'ASK FOLLOW UP PRICES' : '';
+    const due = pricesAskDue(c);
     const txt = first ? first.text : '';   // prices stay saved by date; the cell does not show the date
     if (due) return `<td class="ed opdue" data-k="openingPrices" title="${esc(due + (txt ? ' · last prices: ' + txt : ''))}"><b>${due}</b>${txt ? ` <small>${esc(txt)}</small>` : ''}</td>`;
     return `<td class="ed ${txt ? '' : 'empty'}" data-k="openingPrices" title="${esc(txt)}">${highlight(txt, terms)}</td>`;
@@ -1788,7 +1960,8 @@ function editOpeningPrices(td, c, day, restoreOpts = null) {
     <div class="op-list">${specs.map(line).join('') || '<div class="dnote">No box detail for this container: add the fruit with (+).</div>'}</div>
     ${addCols}
     <div class="op-totals" id="opTotals"></div>
-    <div class="op-foot"><button type="button" class="btn ghost" data-a="cancel">Cancel</button><button type="button" class="btn hot" data-a="save">Save</button></div>`;
+    <div class="op-foot"><button type="button" class="btn ghost" data-a="cancel">Cancel</button><button type="button" class="btn hot" data-a="save">Save</button></div>
+    <div class="op-alert" id="opAlert" hidden></div>`;
   document.body.appendChild(box);
   const place = () => { const rc = td.getBoundingClientRect(); box.style.top = Math.max(8, Math.min(rc.bottom + 4, innerHeight - box.offsetHeight - 8)) + 'px'; box.style.left = Math.max(8, Math.min(rc.left, innerWidth - box.offsetWidth - 8)) + 'px'; };
   place();
@@ -1879,6 +2052,29 @@ function editOpeningPrices(td, c, day, restoreOpts = null) {
     return [...by.values()];
   };
   const list = () => readRows().filter(p => String(p.price || '').trim());
+  /** Rows with a price but no Boxes sold (> 0) — cannot Save / Cancel / leave. */
+  const pricesMissingBoxes = () => list().filter(p => !(Number(p.boxes) > 0));
+  const hideOpAlert = () => {
+    const el = box.querySelector('#opAlert');
+    if (el) { el.hidden = true; el.innerHTML = ''; }
+  };
+  const showOpAlert = (msg) => {
+    const el = box.querySelector('#opAlert');
+    if (!el) return;
+    el.hidden = false;
+    el.innerHTML = `<div class="op-alert-card" role="alert">
+      <b>Alert</b>
+      <p>${esc(msg)}</p>
+      <button type="button" class="btn hot" data-a="opalertdismiss">OK</button>
+    </div>`;
+  };
+  const assertPricesHaveBoxes = () => {
+    const miss = pricesMissingBoxes();
+    if (!miss.length) { hideOpAlert(); return true; }
+    const names = miss.map(p => [p.variety, p.label, p.size, p.price ? `¥${p.price}` : ''].filter(Boolean).join(' '));
+    showOpAlert(`Every price must have Boxes sold.\nMissing on ${miss.length} row${miss.length === 1 ? '' : 's'}:\n${names.slice(0, 8).join('\n')}${names.length > 8 ? `\n… +${names.length - 8} more` : ''}\n\nFill Boxes sold, or clear the price, before Save or Cancel.`);
+    return false;
+  };
   const paintTotals = () => {
     const rows = readRows();
     const daySum = rows.reduce((a, p) => a + (String(p.price || '').trim() && p.boxes != null && !Number.isNaN(p.boxes) ? p.boxes : 0), 0);
@@ -1891,7 +2087,10 @@ function editOpeningPrices(td, c, day, restoreOpts = null) {
     if (e.target.classList.contains('op-bx')) {
       e.target.classList.toggle('has', !!String(e.target.value || '').trim());
     }
-    if (e.target.classList.contains('op-bx') || e.target.classList.contains('op-pr')) paintTotals();
+    if (e.target.classList.contains('op-bx') || e.target.classList.contains('op-pr')) {
+      paintTotals();
+      if (!box.querySelector('#opAlert')?.hidden && pricesMissingBoxes().length === 0) hideOpAlert();
+    }
   });
   box.querySelector('.op-list')?.addEventListener('change', e => {
     if (!e.target.classList.contains('op-bx')) return;
@@ -1942,14 +2141,40 @@ function editOpeningPrices(td, c, day, restoreOpts = null) {
     const unmatched = data.unmatched || [];
     const ambiguous = data.ambiguous || [];
     const warnings = data.warnings || [];
+    const missPack = [...unmatched, ...ambiguous.map(a => a.entry)]
+      .filter(e => e && (!e.packing || e.packing === '—' || e.needsPacking));
+    const packOpts = [...new Set(knownOpRows().map(r => String(r.packType || '').trim()).filter(Boolean))]
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
     const mRows = matched.map((m, i) => previewRow(m.entry, '→ fill', 'ok', 'matched', i)).join('');
     const uRows = unmatched.map((e, i) => previewRow(e, 'no row · click to fix', 'bad', 'unmatched', i)).join('');
     const aRows = ambiguous.map((a, i) => previewRow(a.entry, `${a.rows.length} rows`, 'warn', 'ambiguous', i)).join('');
     el.innerHTML = `<div class="dnote">${matched.length} matched · ${unmatched.length} not in this container · ${ambiguous.length} ambiguous</div>
       ${warnings.length ? `<div class="dnote">${warnings.map(w => esc(w)).join(' · ')}</div>` : ''}
+      ${missPack.length && packOpts.length ? `<div class="dnote op-shot-packask"><b>Packing missing</b> on ${missPack.length} line(s). Pick one to apply to all lines without packing:
+        <select class="op-shot-packsel">${packOpts.map(p => `<option value="${esc(p)}">${esc(p)}</option>`).join('')}</select>
+        <button type="button" class="btn hot" data-a="shotpackapply">Apply packing</button></div>` : ''}
       <table class="op-shot-t"><thead><tr><th>Label</th><th>Variety</th><th>Packing</th><th>Size</th><th>Price</th><th></th></tr></thead>
       <tbody>${mRows}${uRows}${aRows || ''}</tbody></table>
       ${unmatched.length || ambiguous.length ? `<p class="dnote"><b>Review needed:</b> click <b>Label / Variety / Packing / Size</b> on a <b>no row</b> line to change it to a value that exists in this container, then Fill matched prices.</p>` : ''}`;
+  };
+  const applyShotPackingToMissing = async (packType) => {
+    const val = String(packType || '').trim();
+    if (!val) { toast('Pick a packing type.', true); return; }
+    const entries = allShotEntries();
+    let n = 0;
+    for (const e of entries) {
+      if (e.packing && e.packing !== '—' && !e.needsPacking) continue;
+      e.packing = val;
+      e.packRaw = val;
+      e.packTypeHints = [val];
+      e.needsPacking = false;
+      n++;
+    }
+    if (!n) { toast('No lines need packing.'); return; }
+    try {
+      await rematchShotEntries(entries);
+      toast(`Packing applied to ${n} line${n === 1 ? '' : 's'}.`);
+    } catch (err) { toast(err.message || 'Rematch failed', true); }
   };
   const rematchShotEntries = async (entries) => {
     const data = await api('/api/ocr-prices', {
@@ -2093,6 +2318,7 @@ function editOpeningPrices(td, c, day, restoreOpts = null) {
     return n;
   };
   const persistDay = async () => {
+    if (!assertPricesHaveBoxes()) return false;
     const l = list();
     const saved = [];
     for (const p of l) {
@@ -2108,14 +2334,10 @@ function editOpeningPrices(td, c, day, restoreOpts = null) {
         packType: String(p.packType || ''), label: String(p.label || ''), category: String(p.category || ''),
         size: String(p.size || ''), price: String(p.price).trim(),
       };
-      // V168 · empty / 0 boxes = no boxes (do not keep the previous count)
-      if (bx === null || bx === undefined || bx === '' || Number(bx) === 0) {
-        saved.push(entry);
-        continue;
-      }
+      // V226 · every price requires Boxes sold > 0 (blocked earlier by assertPricesHaveBoxes)
       if (Number.isNaN(Number(bx))) { toast(`${p.variety || ''} ${p.size}: boxes must be a number.`, true); return false; }
       bx = Math.round(Number(bx) * 1000) / 1000;
-      if (bx < 0) { toast(`${p.variety || ''} ${p.size}: boxes cannot be negative.`, true); return false; }
+      if (!(bx > 0)) { assertPricesHaveBoxes(); return false; }
       if (Number.isFinite(avail) && bx > avail + 1e-9) {
         toast(`${p.variety || ''} ${p.size}: ${bx} boxes > ${avail} remaining for this day (other days already used ${(fromDesp || Number(p._total) || 0) - avail}).`, true);
         return false;
@@ -2159,6 +2381,8 @@ function editOpeningPrices(td, c, day, restoreOpts = null) {
     return ok;
   };
   const close = async save => {
+    // V226 · Save and Cancel both blocked if any price lacks Boxes sold
+    if (!assertPricesHaveBoxes()) return;
     if (save) { if (await persistDay() === false) return; }
     closeFilter();
     box.remove(); td.classList.remove('editing'); renderContainers();
@@ -2190,6 +2414,7 @@ function editOpeningPrices(td, c, day, restoreOpts = null) {
       return;
     }
     const act = e.target.closest('[data-a]')?.dataset.a; if (!act) return;
+    if (act === 'opalertdismiss') { e.preventDefault(); hideOpAlert(); return; }
     if (act === 'pasteprices') {
       e.preventDefault();
       showShotPanel();
@@ -2197,6 +2422,12 @@ function editOpeningPrices(td, c, day, restoreOpts = null) {
     }
     if (act === 'shotparse') { e.preventDefault(); parseShotText(); return; }
     if (act === 'shotapply') { e.preventDefault(); applyShotPrices(); return; }
+    if (act === 'shotpackapply') {
+      e.preventDefault();
+      const sel = box.querySelector('.op-shot-packsel');
+      applyShotPackingToMissing(sel?.value || '');
+      return;
+    }
     if (act === 'shotclose') {
       e.preventDefault();
       const panel = box.querySelector('#opShotPanel');
@@ -2385,6 +2616,63 @@ function askEtaVesselScope(c, dateLabel) {
     box.querySelector('[data-a="all"]')?.focus();
   });
 }
+/** Ask whether this ATA date applies to every Vessel Code on the same Vessel Name. */
+function askAtaVesselScope(c, iso) {
+  const sibs = sameVesselContainers(c);
+  if (!isISO(iso) || !String(c.vesselName || '').trim() || sibs.length <= 1) return Promise.resolve('one');
+  return new Promise(resolve => {
+    document.querySelectorAll('.opbox.ata-scope-box').forEach(el => el.remove());
+    const box = document.createElement('div');
+    box.className = 'opbox ata-scope-box';
+    const ship = esc(c.vesselName);
+    const codes = [...new Set(sibs.map(x => x.vesselCode).filter(Boolean))];
+    const shown = codes.slice(0, 10);
+    const more = codes.length - shown.length;
+    box.innerHTML = `<div class="op-head">Apply this ATA to the whole vessel?</div>
+      <p class="op-prev">Vessel name <b>${ship}</b> has <b>${sibs.length}</b> containers (different Vessel Codes). ATA <b>${esc(fmt(iso))}</b>.</p>
+      <p class="op-prev">Apply this date to every Vessel Code on this vessel, or only to <b>${esc(c.vesselCode || c.containerNo || 'this one')}</b>?</p>
+      <p class="dnote">${shown.map(esc).join(', ')}${more > 0 ? ` and ${more} more` : ''}</p>
+      <div class="op-foot">
+        <button type="button" class="btn hot" data-a="all">All vessel codes on this vessel</button>
+        <button type="button" class="btn ghost" data-a="one">Only this Vessel Code</button>
+        <button type="button" class="btn ghost" data-a="cancel">Cancel</button>
+      </div>`;
+    document.body.appendChild(box);
+    box.style.top = '18%';
+    box.style.left = '50%';
+    box.style.transform = 'translateX(-50%)';
+    const done = v => { box.remove(); resolve(v); };
+    box.addEventListener('click', e => {
+      const a = e.target.closest('[data-a]')?.dataset.a;
+      if (a === 'all' || a === 'one' || a === 'cancel') done(a);
+    });
+    box.addEventListener('keydown', e => { if (e.key === 'Escape') done('cancel'); });
+    box.querySelector('[data-a="all"]')?.focus();
+  });
+}
+/** Save an ATA date. Same Vessel Name can share it after the user confirms. Returns 'one', 'all', or false if cancelled. */
+async function saveAta(c, iso) {
+  if (!isISO(iso)) return (await patchContainer(c, { ata: iso })) ? 'one' : false;
+  if (String(c.ata || '') === iso) return 'one';
+  const scope = await askAtaVesselScope(c, iso);
+  if (scope === 'cancel') return false;
+  const targets = scope === 'all' ? sameVesselContainers(c) : [c];
+  let n = 0;
+  const skipped = [];
+  for (const x of targets) {
+    if (String(x.ata || '') === iso) { n++; continue; }
+    const err = dateOrderError(x, { ata: iso });
+    if (err) { skipped.push(x.vesselCode || x.containerNo || x.key); continue; }
+    if (await patchContainer(x, { ata: iso })) n++;
+  }
+  if (scope === 'all' && targets.length > 1) {
+    const ship = c.vesselName || 'this vessel';
+    toast(skipped.length
+      ? `ATA ${fmt(iso)} saved on ${n} container${n === 1 ? '' : 's'} of ${ship}. Not changed: ${skipped.join(', ')} (Sales Start or Sales End is before this ATA).`
+      : `ATA ${fmt(iso)} saved on ${n} container${n === 1 ? '' : 's'} of ${ship}.`);
+  }
+  return scope;
+}
 function etaPatchForContainer(x, v, mode) {
   // mode: first original | update/clear updated. Mirror the same intent on each sibling.
   const orig = etaOriginalOf(x);
@@ -2541,6 +2829,11 @@ function startEdit(td, c) {
     const v = input.value.trim();
     // a date cell that held text (e.g. "NO INFORMATION") is only replaced when a date is picked
     const unchanged = col.date && !v && !isISO(c[k]);
+    if (save && !unchanged && v !== (c[k] ?? '') && k === 'ata' && isISO(v)) {
+      await saveAta(c, v);
+      renderContainers();
+      return;
+    }
     if (save && !unchanged && v !== (c[k] ?? '')) await patchContainer(c, { [k]: k === 'status' ? enStatus(v) : (k === 'salesCity' || k === 'client') ? v.toUpperCase() : v });
     renderContainers();
   };
@@ -3156,7 +3449,7 @@ const isLofClient = name => /^LOF\b/i.test(String(name || '').trim());
 const isOurOffice = name => isFC(name) || isLofClient(name);
 // Copy for WeChat only: LOF-PENGSHENG -> LOF-PS (subcliente abbreviations). Fruit Color stays FRUIT COLOR.
 const LOF_SUB = {
-  PENGSHENG: 'PS', SHUNFA: 'SF', ZHONGXING: 'ZX', CCMAX: 'CCMAX', BALONGZUO: 'BLZ', BALONGZHOU: 'BLZ',
+  PENGSHENG: 'PS', SHUNFA: 'SF', ZHONGXIN: 'ZX', ZHONGXING: 'ZX', CCMAX: 'CCMAX', BALONGZUO: 'BLZ', BALONGZHOU: 'BLZ',
   FAIKEE: 'FK', HENGJING: 'HJ', JUNLI: 'JL', SAMS: 'SM', YUEHAO: 'YH', YOGO: 'YG',
   'ZHXING FRUIT': 'ZF', ZHXING: 'ZF', ZHXINGFRUIT: 'ZF',
   SUPAFRESH: 'SPF', 'SUPA FRESH': 'SPF',
@@ -4107,36 +4400,142 @@ function bind() {
     downloadXLSX(name, [['Chile Office', [header, ...body]]]);
     toast(`Exported ${list.length} container${list.length === 1 ? '' : 's'} with ATA ≤ ${fmt(today)} to "${name}" (Downloads).`);
   });
-  // V78 · Download Quality: Excel from QC report PDFs (A001.pdf…) for every Tracking row with QC Report YES
-  $('#cQuality')?.addEventListener('click', async () => {
-    if (REMOTE) { toast('Download Quality only works on the PC with the QC Reports folder.', true); return; }
-    const containers = state.containers.filter(c => qcHasReport(c)).map(c => ({
-      transport: c.transport || (isAir(c) ? 'A' : 'M'),
-      vesselCode: c.vesselCode,
-      containerNo: c.containerNo || '',
-      salesCity: c.salesCity || '',
-      species: c.species || '',
-      client: c.client || '',
-    }));
-    if (!containers.length) { toast('No cargos with QC Report YES.', true); return; }
+  $('#qltyAttach')?.addEventListener('click', () => {
+    if (!state.edit) { toast('Turn on Edit mode in Settings to attach quality files.', true); return; }
+    $('#qltyFile')?.click();
+  });
+  $('#qltyFile')?.addEventListener('change', async e => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!state.edit) { toast('Turn on Edit mode in Settings to attach quality files.', true); return; }
     try {
-      toast(`Reading QC PDFs for ${containers.length} cargo${containers.length === 1 ? '' : 's'}…`);
-      const data = await api('/api/qc-quality', {
+      toast('Reading quality Excel…');
+      const buf = await file.arrayBuffer();
+      const data = await api('/api/quality/import', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ containers }),
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: buf,
       });
-      if (!data.rows?.length) {
-        const err = (data.errors || []).map(e => e.id + ': ' + e.error).join(' · ') || 'No box rows found in the PDFs.';
-        toast(err, true);
-        return;
+      qltyRows = data.rows || [];
+      if (Array.isArray(data.firmness)) qltyFirmRows = data.firmness;
+      if (!$('#qltyFilters')) $('#qltyBody').innerHTML = '<div id="qltyFilters" class="qlty-filters"></div><div id="qltyResults"></div>';
+      qltyEnsurePop();
+      renderQltyFilters();
+      renderQltyResults();
+      const added = data.added || 0;
+      const skipped = data.skipped || 0;
+      if (data.kind === 'firmness') {
+        toast(`Added ${added} new firmness reading${added === 1 ? '' : 's'}. ${skipped} already stored.`);
+      } else {
+        const updated = data.updated || 0;
+        toast(`Added ${added} new sample${added === 1 ? '' : 's'}. Updated ${updated}. ${skipped} unchanged.`);
       }
-      const name = `Calidad QC ${fmt(todayISO())}.xlsx`;
-      downloadXLSX(name, [['Quality', [data.headers, ...data.rows]]]);
-      const warn = (data.errors || []).length ? ` · ${data.errors.length} warning(s)` : '';
-      toast(`Exported ${data.count} box row(s) from ${data.cargos} cargo(s) to "${name}"${warn}.`);
-    } catch (e) {
-      toast('Download Quality failed: ' + e.message, true);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+  $('#qltyBody')?.addEventListener('click', e => {
+    const roll = e.target.closest('[data-qlty-rollup]');
+    if (roll) {
+      qltyRollup = roll.dataset.qltyRollup === 'compare' ? 'compare' : 'avg';
+      qltyLineOpen = '';
+      renderQltyResults();
+      return;
+    }
+    const cmp = e.target.closest('[data-qlty-compare]');
+    if (cmp) {
+      qltyCompareBy = cmp.dataset.qltyCompare || '';
+      qltyRollup = 'compare';
+      qltyLineOpen = '';
+      renderQltyResults();
+      return;
+    }
+    const line = e.target.closest('[data-qlty-line]');
+    if (line) {
+      const key = line.dataset.qltyLine || '';
+      qltyLineOpen = qltyLineOpen === key ? '' : key;
+      renderQltyResults();
+      return;
+    }
+    const group = e.target.closest('[data-qlty-group]');
+    if (group) {
+      qltyGroup = group.dataset.qltyGroup;
+      renderQltyResults();
+      return;
+    }
+    const filter = e.target.closest('[data-qlty-filter]');
+    if (filter) { qltyOpenFilter(filter.dataset.qltyFilter, filter); return; }
+    if (e.target.id === 'qltyClear') qltyResetFilters();
+  });
+  document.addEventListener('click', e => {
+    if (e.target.closest('#qltyPopClear')) { qltyFilterClearOne(); return; }
+    if (e.target.closest('#qltyPopAll')) { qltyFilterSelectAll(); return; }
+    if (e.target.closest('#qltyPop') || e.target.closest('[data-qlty-filter]')) return;
+    if (qltyOpen) qltyClosePop();
+  });
+  document.addEventListener('input', e => {
+    if (e.target.id === 'qltyFind') {
+      const q = e.target.value;
+      $('#qltyPop')?.querySelectorAll('.qlty-opt').forEach(el => {
+        el.hidden = !qltyMatchQuery(el.dataset.label || el.textContent || '', q);
+      });
+      return;
+    }
+    if (e.target.id === 'qltyFrom' || e.target.id === 'qltyTo') {
+      qltyFrom = $('#qltyFrom')?.value || '';
+      qltyTo = $('#qltyTo')?.value || '';
+      renderQltyFilters();
+      renderQltyResults();
+    }
+  });
+  document.addEventListener('change', e => {
+    if (!e.target.closest('#qltyPop')) return;
+    if (e.target.matches('[data-qlty-val]')) {
+      const dim = $('#qltyPop')?.dataset.dim;
+      if (!dim) return;
+      if (!qltyPick[dim]) qltyPick[dim] = new Set();
+      if (e.target.checked) qltyPick[dim].add(e.target.dataset.qltyVal);
+      else qltyPick[dim].delete(e.target.dataset.qltyVal);
+      if (QLTY_SPLIT_DIMS.includes(dim) && qltyPick[dim].size >= 2) qltyCompareBy = dim;
+      renderQltyFilters();
+      renderQltyResults();
+    }
+    if (e.target.matches('[data-qlty-defect]')) {
+      if (e.target.checked) qltyDefectOn.add(e.target.dataset.qltyDefect);
+      else qltyDefectOn.delete(e.target.dataset.qltyDefect);
+      renderQltyFilters();
+      renderQltyResults();
+    }
+    if (e.target.matches('[data-qlty-exporter]')) {
+      const name = String(e.target.dataset.qltyExporter || '').toUpperCase();
+      if (e.target.checked) qltyExporter.add(name);
+      else qltyExporter.delete(name);
+      if (!qltyExporter.size) {
+        qltyExporter.add('GESEX');
+        e.target.checked = name === 'GESEX';
+      }
+      qltyDropHiddenPicks();
+      const mode = qltyExporterMode();
+      if (mode === 'compare') qltyGroup = 'param';
+      else if (mode === 'other' && !qltyChartGroups().some(g => g.k === qltyGroup)) qltyGroup = 'variety';
+      else if (mode === 'gesex' && !qltyChartGroups().some(g => g.k === qltyGroup)) qltyGroup = 'variety';
+      renderQltyFilters();
+      renderQltyResults();
+    }
+    if (e.target.matches('[data-qlty-param]')) {
+      const k = e.target.dataset.qltyParam;
+      if (e.target.checked) qltyParamOn.add(k);
+      else qltyParamOn.delete(k);
+      if (k === 'durofel' && e.target.checked) qltyGroup = 'param';
+      renderQltyFilters();
+      renderQltyResults();
+    }
+    if (e.target.id === 'qltyFrom' || e.target.id === 'qltyTo') {
+      qltyFrom = $('#qltyFrom')?.value || '';
+      qltyTo = $('#qltyTo')?.value || '';
+      renderQltyFilters();
+      renderQltyResults();
     }
   });
   $('#ttable thead').addEventListener('click', e => {
@@ -4246,16 +4645,43 @@ function bind() {
   // save (+ force publish so the phone gets latest Market Prices / Tracking)
   $('#saveBtn').addEventListener('click', async () => {
     try {
-      const r = await api('/api/save', { method: 'POST' });
+      const r = await api('/api/save', { method: 'POST', timeoutMs: 120000 });
       state.lastSave = r;
       showLastSave();
       $('#lastSave').classList.add('fresh');
       const pubOk = r.publish?.state === 'ok';
       const pubErr = r.publish?.error;
+      const dbName = r.fullDb ? ` · Full DB ${r.fullDb}` : ' · Full DB in Saves\\Full DB';
       toast(pubOk
-        ? 'Saved · phone link updated with the latest data.'
-        : (pubErr ? `Saved to CSV. Phone publish failed: ${pubErr}` : 'Saved. Both tables were written as CSV to the Saves folder.'));
+        ? `Saved · phone updated${dbName}`
+        : (pubErr ? `Saved (CSV + Full DB). Phone publish failed: ${pubErr}` : `Saved CSV + Full DB${dbName}`));
     } catch (e) { toast('Save failed: ' + e.message, true); }
+  });
+  // V233 · Restore from dated Full DB json
+  $('#restoreDbFile')?.addEventListener('change', async e => {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!f) return;
+    if (!state.edit) { toast('Turn on Edit mode in Settings to restore.', true); return; }
+    if (!/\.json$/i.test(f.name || '')) { toast('Choose a .json Full DB file.', true); return; }
+    const ok = confirm(`Restore Kuai Tracking from:\n${f.name}\n\nThis replaces ALL current containers and Daily Sales with that snapshot.\nA safety copy of today's data is saved first in Saves\\Full DB.`);
+    if (!ok) return;
+    try {
+      const text = await f.text();
+      let parsed;
+      try { parsed = JSON.parse(text); }
+      catch { toast('That file is not valid JSON.', true); return; }
+      const r = await api('/api/restore-db', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(parsed),
+        timeoutMs: 120000,
+      });
+      await load();
+      toast(`Restored ${r.containers} containers · ${r.daily} Daily Sales.` + (r.preBackup ? ` Safety copy: ${r.preBackup}` : ''));
+    } catch (err) {
+      toast('Restore failed: ' + (err.message || err), true);
+    }
   });
 
   // daily
@@ -4265,10 +4691,12 @@ function bind() {
   $('#adForm').addEventListener('change', previewAdd);
   $('#adForm').addEventListener('submit', e => { e.preventDefault(); addRowFromDialog().catch(err => toast(err.message, true)); });
   $('#upOk').addEventListener('click', () => {
-    const updates = [...document.querySelectorAll('#upBody [data-upfield]:checked')].map(el => ({
-      key: el.dataset.upkey,
-      field: el.dataset.upfield,
-    }));
+    const updates = [];
+    for (const el of document.querySelectorAll('#upBody [data-upfield]:checked')) {
+      const field = el.dataset.upfield;
+      const keys = String(el.dataset.upkeys || el.dataset.upkey || '').split(',').map(s => s.trim()).filter(Boolean);
+      for (const key of keys) updates.push({ key, field });
+    }
     const packEl = $('#upPackType');
     const defaultPackType = packEl ? String(packEl.value || '').trim() : '';
     if ($('#upAskPack') && !defaultPackType) {
@@ -4468,6 +4896,11 @@ function lockGateViewport() {
     'content', 'width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no, viewport-fit=cover');
   document.documentElement.style.touchAction = 'none';
 }
+function unlockGateViewport() {
+  document.querySelector('meta[name="viewport"]')?.setAttribute(
+    'content', 'width=device-width, initial-scale=1, viewport-fit=cover');
+  document.documentElement.style.touchAction = '';
+}
 // Login stays valid for 7 days on this browser. The password is asked again after that.
 const LOGIN_WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 const LOGIN_WEEK_KEY = 'kt-login-week';
@@ -4502,7 +4935,7 @@ function askPassword(msg, opts = {}) {
     const err = $('#gateErr');
     if (err) { err.hidden = !msg; err.textContent = msg || ''; }
     const pw = $('#gatePw');
-    if (pw) { pw.value = ''; pw.focus({ preventScroll: true }); }
+    if (pw) { pw.disabled = false; pw.value = ''; pw.focus({ preventScroll: true }); }
     const go = $('#gateGo');
     if (go) go.disabled = false;
     $('#gateForm').onsubmit = e => {
@@ -4642,9 +5075,13 @@ function startEditorWatch() {
 }
 async function unlockEditor() {
   hideEditorKick();
+  // Silent week-login must give up quickly so the password box can be typed.
+  const silentAbort = new AbortController();
+  const silentTimer = setTimeout(() => silentAbort.abort(), 10000);
+  const signal = silentAbort.signal;
   // Mac policy: visualization only — never claim (Windows keeps the editor)
   try {
-    const pol = await fetch('/api/editor/policy').then(r => r.json());
+    const pol = await api('/api/editor/policy', { timeoutMs: 5000, retries: 0, signal });
     if (pol.forceViewOnly) {
       editorLive = false;
       state.viewOnly = true;
@@ -4652,18 +5089,21 @@ async function unlockEditor() {
       startEditorWatch();
       return { viewOnly: true };
     }
-  } catch { /* old server — fall through to claim */ }
-  const claimEditorPw = pw => api('/api/editor/claim', {
+  } catch { /* old/slow server — fall through to claim */ }
+  // V232 · claim must stay snappy (server no longer awaits Drive). Long timeouts left UI on "Starting…".
+  const claimEditorPw = (pw, quiet) => api('/api/editor/claim', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ password: pw }),
     timeoutMs: 8000,
+    retries: 0,
+    ...(quiet ? { signal } : {}),
   });
   const viewOnlyMac = e => e?.message && /visualization-only|Mac is visualization/i.test(e.message);
   const remembered = recalledLoginWeek();
   if (remembered) {
     try {
-      await claimEditorPw(remembered);
+      await claimEditorPw(remembered, true);
       editorLive = true;
       hideEditorKick();
       startEditorHeartbeat();
@@ -4680,14 +5120,14 @@ async function unlockEditor() {
       if (/wrong password/i.test(e.message || '')) forgetLoginWeek();
     }
   }
+  clearTimeout(silentTimer);
   let msg = null;
   for (;;) {
     const pw = await askPassword(msg, { text: EDITOR_GATE_TEXT, keepOpen: true });
     const go = $('#gateGo');
-    if (go) { go.disabled = true; go.textContent = 'Opening (syncing latest)…'; }
+    if (go) { go.disabled = true; go.textContent = 'Opening…'; }
     try {
-      // V133 · hard cap so a frozen Drive sync never leaves the gate stuck
-      await claimEditorPw(pw);
+      await claimEditorPw(pw, false);
       rememberLoginWeek(pw);
       break;
     } catch (e) {
@@ -4845,10 +5285,15 @@ function bindTrackingDropImport() {
   });
 }
 function refreshUpChangeCounts() {
-  const rows = document.querySelectorAll('#upBody [data-uprow]');
+  const rows = [...document.querySelectorAll('#upBody [data-uprow]')];
   const blocks = [...document.querySelectorAll('#upBody .up-upd-block')].filter(b => b.querySelector('[data-uprow]'));
+  const keys = new Set();
+  for (const row of rows) {
+    const raw = row.querySelector('[data-upfield]')?.dataset.upkeys || '';
+    raw.split(',').map(s => s.trim()).filter(Boolean).forEach(k => keys.add(k));
+  }
   const nCh = rows.length;
-  const nBlk = blocks.length;
+  const nBlk = keys.size || blocks.length;
   const cEl = $('#upChCount'); if (cEl) cEl.textContent = String(nCh);
   const bEl = $('#upBlkCount'); if (bEl) bEl.textContent = String(nBlk);
   const headB = document.querySelector('#upBody .up-upd-head b');
@@ -4870,31 +5315,52 @@ function refreshUpChangeCounts() {
   }
 }
 async function muteUploadChange(btn) {
-  const payload = {
-    key: btn.dataset.muteKey || '',
+  let members = [];
+  try { members = JSON.parse(btn.dataset.muteMembers || '[]'); } catch { members = []; }
+  if (!Array.isArray(members) || !members.length) {
+    members = [{
+      key: btn.dataset.muteKey || '',
+      vesselCode: btn.dataset.muteVessel || '',
+      containerNo: btn.dataset.muteCont || '',
+      transport: btn.dataset.muteTransport || '',
+    }];
+  }
+  const base = {
     field: btn.dataset.muteField || '',
     old: btn.dataset.muteOld || '',
     new: btn.dataset.muteNew || '',
     label: btn.dataset.muteLabel || '',
     kind: btn.dataset.muteKind || '',
-    vesselCode: btn.dataset.muteVessel || '',
-    containerNo: btn.dataset.muteCont || '',
-    transport: btn.dataset.muteTransport || '',
   };
   btn.disabled = true;
   try {
-    await api('/api/upload-ignore', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      timeoutMs: 8000,
-    });
+    for (const m of members) {
+      if (!m?.key) continue;
+      await api('/api/upload-ignore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...base,
+          key: m.key,
+          vesselCode: m.vesselCode || '',
+          containerNo: m.containerNo || '',
+          transport: m.transport || '',
+          old: m.old != null && m.old !== '' ? m.old : base.old,
+          new: m.new != null && m.new !== '' ? m.new : base.new,
+          kind: m.kind || base.kind,
+          label: m.label || base.label,
+        }),
+        timeoutMs: 8000,
+      });
+    }
     const row = btn.closest('[data-uprow]');
     const block = btn.closest('.up-upd-block');
     row?.remove();
     if (block && !block.querySelector('[data-uprow]')) block.remove();
     refreshUpChangeCounts();
-    toast('Won’t show that change again on future uploads.');
+    toast(members.length > 1
+      ? `Won’t show that change again on ${members.length} containers.`
+      : 'Won’t show that change again on future uploads.');
   } catch (e) {
     btn.disabled = false;
     throw e;
@@ -4928,48 +5394,100 @@ async function unignoreUploadChange(id) {
   toast('That change will show again on the next upload if it still differs.');
   await openIgnoredUploadDlg();
 }
+/** Same vessel + same field + same old→new = one tick (e.g. one ETA for the whole ship). */
+function uploadChangeGroups(updates) {
+  const groups = [];
+  const index = new Map();
+  for (const u of updates || []) {
+    const ship = String(u.vesselName || '').trim().toUpperCase();
+    const transport = /^A/i.test(u.transport) ? 'A' : 'M';
+    for (const ch of u.changes || []) {
+      const shipKey = ship || `CODE:${String(u.vesselCode || '').trim().toUpperCase()}`;
+      // ETA / ETD / week belong to the ship: same new date = one row, even if current dates differ.
+      const shipDate = ch.field === 'eta' || ch.field === 'etd' || ch.field === 'week';
+      const sig = shipDate
+        ? [shipKey, transport, ch.field, ch.new].join('\u0001')
+        : [shipKey, transport, ch.field, ch.kind, ch.old, ch.new].join('\u0001');
+      let g = index.get(sig);
+      if (!g) {
+        g = {
+          field: ch.field, label: ch.label, kind: ch.kind, old: ch.old, new: ch.new,
+          vesselName: u.vesselName || '', transport: u.transport || '', members: [], olds: [],
+        };
+        index.set(sig, g);
+        groups.push(g);
+      }
+      if (ch.old && !g.olds.includes(ch.old)) g.olds.push(ch.old);
+      const key = ch.key || u.key;
+      if (key && !g.members.some(m => m.key === key)) {
+        g.members.push({
+          key, vesselCode: u.vesselCode || '', containerNo: u.containerNo || '',
+          transport: u.transport || '', vesselName: u.vesselName || '',
+          old: ch.old, new: ch.new, kind: ch.kind, label: ch.label,
+        });
+      }
+    }
+  }
+  return groups;
+}
+function uploadGroupHtml(g) {
+  const multi = g.members.length > 1;
+  const keys = g.members.map(m => m.key).join(',');
+  const kindLab = g.kind === 'add' ? 'Add' : g.kind === 'etaUpdated' ? 'ETA Updated' : 'Replace';
+  const air = /^A/i.test(g.transport) ? 'Air' : 'Sea';
+  const codes = g.members.map(m => m.vesselCode).filter(Boolean);
+  const shown = codes.slice(0, 14);
+  const more = codes.length - shown.length;
+  const head = multi
+    ? `<div class="up-upd-code"><b>${esc(g.vesselName || '—')}</b> · ${air} · same change on <b>${g.members.length}</b> containers</div>
+       <div class="dnote">One tick applies it to the whole vessel: ${shown.map(c => `<b>${esc(c)}</b>`).join(', ')}${more > 0 ? ` +${more} more` : ''}</div>`
+    : `<div class="up-upd-code"><b>${esc(g.members[0]?.vesselCode || '—')}</b> · ${esc(g.members[0]?.containerNo || '—')} · ${air} · ${esc(g.vesselName || '')}</div>`;
+  const oldText = (g.olds || []).length > 1 ? `${g.olds.length} different current values` : g.old;
+  const members = JSON.stringify(g.members.map(m => ({
+    key: m.key, vesselCode: m.vesselCode, containerNo: m.containerNo, transport: m.transport,
+    old: m.old, new: m.new, kind: m.kind, label: m.label,
+  })));
+  return `<div class="up-upd-block" data-upblock="${esc(keys)}">
+    ${head}
+    <div class="up-upd-row ${esc(g.kind)}" data-uprow>
+      <label class="up-upd-main">
+        <input type="checkbox" checked data-upkeys="${esc(keys)}" data-upfield="${esc(g.field)}">
+        <span class="up-upd-lab"><i class="up-kind">${kindLab}</i> ${esc(g.label)}</span>
+        <span class="up-upd-old" title="Current">${esc(oldText)}</span>
+        <span class="up-upd-arrow">→</span>
+        <span class="up-upd-new" title="From file">${esc(g.new)}</span>
+      </label>
+      <button type="button" class="btn ghost up-mute"
+        data-mute-members="${esc(members)}"
+        data-mute-field="${esc(g.field)}"
+        data-mute-old="${esc(oldText)}"
+        data-mute-new="${esc(g.new)}"
+        data-mute-label="${esc(g.label)}"
+        data-mute-kind="${esc(g.kind)}"
+        title="Hide this exact change on future uploads">No mostrar nuevamente</button>
+    </div>
+  </div>`;
+}
 function showUploadSummary(name, r) {
   const codes = r.newCodes || [];
   const nv = (r.newVessels || []).length;
   const updates = r.updates || [];
-  const nCh = r.updateCount || updates.reduce((n, u) => n + (u.changes || []).length, 0);
+  const groups = uploadChangeGroups(updates);
+  const nCont = new Set(groups.flatMap(g => g.members.map(m => m.key))).size;
+  const nCh = groups.length;
   $('#upTitle').textContent = name;
   $('#upHead').textContent = nCh ? 'Check before loading · confirm updates' : 'Check before loading';
   const updateHtml = updates.length ? `
     <div class="up-upd">
       <div class="up-upd-head">
-        <b><span id="upChCount">${nCh}</span> change${nCh === 1 ? '' : 's'}</b> on <span id="upBlkCount">${updates.length}</span> existing container${updates.length === 1 ? '' : 's'}
+        <b><span id="upChCount">${nCh}</span> change${nCh === 1 ? '' : 's'}</b> on <span id="upBlkCount">${nCont}</span> existing container${nCont === 1 ? '' : 's'}
         <span class="up-upd-acts">
           <button type="button" class="btn ghost" data-upall="1">Select all</button>
           <button type="button" class="btn ghost" data-upall="0">Select none</button>
         </span>
       </div>
-      <p class="up-sub">Tick what you want to apply. <b class="up-add">Add</b> = cell was empty. <b class="up-rep">Replace</b> = old value → new value. <b class="up-eta">ETA Updated</b> = keeps the first ETA as Original and stores the file date as Updated (Status uses Updated). <b>No mostrar nuevamente</b> hides that exact change on future uploads (saved in Settings).</p>
-      <div class="up-upd-list">${updates.map(u => `
-        <div class="up-upd-block" data-upblock="${esc(u.key)}">
-          <div class="up-upd-code"><b>${esc(u.vesselCode || '—')}</b> · ${esc(u.containerNo || '—')} · ${/^A/i.test(u.transport) ? 'Air' : 'Sea'} · ${esc(u.vesselName || '')}</div>
-          ${(u.changes || []).map(ch => `
-            <div class="up-upd-row ${ch.kind}" data-uprow>
-              <label class="up-upd-main">
-                <input type="checkbox" checked data-upkey="${esc(ch.key)}" data-upfield="${esc(ch.field)}">
-                <span class="up-upd-lab"><i class="up-kind">${ch.kind === 'add' ? 'Add' : ch.kind === 'etaUpdated' ? 'ETA Updated' : 'Replace'}</i> ${esc(ch.label)}</span>
-                <span class="up-upd-old" title="Current">${esc(ch.old)}</span>
-                <span class="up-upd-arrow">→</span>
-                <span class="up-upd-new" title="From file">${esc(ch.new)}</span>
-              </label>
-              <button type="button" class="btn ghost up-mute"
-                data-mute-key="${esc(ch.key)}"
-                data-mute-field="${esc(ch.field)}"
-                data-mute-old="${esc(ch.old)}"
-                data-mute-new="${esc(ch.new)}"
-                data-mute-label="${esc(ch.label)}"
-                data-mute-kind="${esc(ch.kind)}"
-                data-mute-vessel="${esc(u.vesselCode || '')}"
-                data-mute-cont="${esc(u.containerNo || '')}"
-                data-mute-transport="${esc(u.transport || '')}"
-                title="Hide this exact change on future uploads">No mostrar nuevamente</button>
-            </div>`).join('')}
-        </div>`).join('')}
+      <p class="up-sub">Tick what you want to apply. The same change on one vessel (for example one ETA for the whole ship) is a single row: one tick updates every container listed. <b class="up-add">Add</b> = cell was empty. <b class="up-rep">Replace</b> = old value → new value. <b class="up-eta">ETA Updated</b> = keeps the first ETA as Original and stores the file date as Updated (Status uses Updated). <b>No mostrar nuevamente</b> hides that exact change on future uploads (saved in Settings).</p>
+      <div class="up-upd-list">${groups.map(uploadGroupHtml).join('')}</div>
     </div>` : '';
   $('#upBody').innerHTML = `
     <div class="up-nums">
@@ -5010,7 +5528,8 @@ async function load() {
   let s, offline = false;
   if (REMOTE) { ({ s, offline } = await loadRemote()); }
   else try {
-    s = await api('/api/state');
+    // V229/V230 · retry while server starts; /api/state is large (~4MB) and can take >12s when busy
+    s = await api('/api/state', { timeoutMs: 25000, retries: 1 });
     if (s.viewOnly) { try { localStorage.setItem('kt-cache', JSON.stringify(s)); } catch { } }
   } catch (e) {
     let cached = null; try { cached = JSON.parse(localStorage.getItem('kt-cache')); } catch { }
@@ -5172,16 +5691,49 @@ if (!TRACY) {
   bind();
   setEdit(state.edit);
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => { });
-  (async () => {
-    if (!REMOTE) await unlockEditor();
+  const showBootGate = (label, errText) => {
+    const gate = $('#gate');
+    if (!gate) return;
+    lockGateViewport();
+    pickGateScene();
+    gate.hidden = false;
+    const text = $('#gateText');
+    if (text) text.textContent = EDITOR_GATE_TEXT || 'Enter the password to view the containers.';
+    const err = $('#gateErr');
+    if (err) { err.hidden = !errText; err.textContent = errText || ''; }
     const go = $('#gateGo');
-    if (go) { go.disabled = true; go.textContent = 'Loading data…'; }
+    if (go) {
+      go.onclick = null;
+      go.disabled = !!(label && !errText);
+      go.textContent = errText ? 'Retry' : (label || 'Unlock Tracking');
+      if (errText) {
+        go.onclick = e => { e.preventDefault(); location.reload(); };
+      }
+    }
+    const pw = $('#gatePw');
+    // Keep the password box typeable. Disabling it left the form stuck on Opening.
+    if (pw) pw.disabled = false;
+  };
+  (async () => {
+    // V232 · show Opening briefly; never leave password locked forever on a hung claim
+    showBootGate('Opening…');
+    if (!REMOTE) await unlockEditor();
+    showBootGate('Loading data…');
     await load();
+    if (!Array.isArray(state.containers) || !state.containers.length) {
+      throw new Error('No container data loaded. Click Retry or open Start Kuai Tracking.');
+    }
+    const pw = $('#gatePw'); if (pw) pw.disabled = false;
     $('#gate').hidden = true;
+    unlockGateViewport();
     if (state.viewOnly && !REMOTE) startEditorWatch();
   })().catch(e => {
-    $('#gate').hidden = true;
-    toast(REMOTE ? e.message : 'Could not reach the Kuai Tracking server. Open "Start Kuai Tracking". ' + e.message, true);
+    const msg = String(e && e.message || e);
+    const nice = REMOTE ? msg
+      : (msg.includes('Start Kuai Tracking') || msg.includes('Retry') ? msg
+        : 'Could not load Kuai Tracking. ' + msg);
+    showBootGate('Retry', nice);
+    toast(nice, true);
   });
   // refresh "arriving soon" and the last-save label (scheduled saves happen on the server)
   setInterval(() => { if (state.viewOnly && !document.querySelector('td.editing')) load().catch(() => { }); }, REMOTE ? 5 * 60000 : 60000);
@@ -5283,6 +5835,14 @@ async function pasteInto(s, clip) {
   }
   if (s.t === 'c' && s.k === 'eta') {
     toast('Open the ETA cell to edit ETA Updated (Original stays fixed).', true);
+    return;
+  }
+  if (s.t === 'c' && s.k === 'ata') {
+    const iso = asISO(String(clip.value ?? ''));
+    if (!iso) { toast('ATA needs a date (dd-mm-yyyy).', true); return; }
+    const scope = await saveAta(rec, iso);
+    if (scope) renderContainers();
+    if (scope === 'one') toast('Pasted.');
     return;
   }
   const want = kindOf(s.t, s.k);
@@ -5456,7 +6016,7 @@ document.addEventListener('mousedown', e => {
 const PROGRAM = [
   { name: 'SHUNFA', target: 15, alias: ['SHUNFA', 'SHUN FA'] },
   { name: 'YUEHAO', target: 25, alias: ['YUEHAO', 'YUE HAO'] },
-  { name: 'ZHONGXING', target: 15, alias: ['ZHONGXING', 'ZHONG XING', 'ZHXING'] },
+  { name: 'ZHONGXIN', target: 15, alias: ['ZHONGXIN', 'ZHONGXING', 'ZHONG XIN', 'ZHONG XING', 'ZHXING'] },
   { name: 'PENGSHENG', target: 15, alias: ['PENGSHENG', 'PENG SHENG'] },
   { name: 'BALONGZHOU', target: 10, alias: ['BALONGZHOU', 'BA LONG ZHOU'] },
   { name: 'ZHIZUNBAO', target: 7, alias: ['ZHIZUNBAO', 'ZHI ZUN BAO'] },
@@ -5482,7 +6042,947 @@ function isoWeek(iso) {
   return { y: d.getFullYear(), w: 1 + Math.round(((d - first) / 86400000 - 3 + ((first.getDay() + 6) % 7)) / 7) };
 }
 
+let qltyRows = [];
+let qltyFirmRows = [];
+const qltyExporter = new Set(['GESEX']);
+let qltyFrom = '';
+let qltyTo = '';
+let qltyOpen = '';
+let qltyGroup = 'variety';
+let qltyLineOpen = '';
+let qltyRollup = 'avg';
+let qltyCompareBy = '';
+const QLTY_SPLIT_DIMS = ['grower', 'packing', 'variety', 'size', 'label'];
+const qltyPick = {};
+const qltyDefectOn = new Set();
+const qltyParamOn = new Set();
+
+const QLTY_DIMS = [
+  { k: 'shipment', t: 'Shipment' },
+  { k: 'city', t: 'City' },
+  { k: 'receiver', t: 'Receiver' },
+  { k: 'transport', t: 'Transport' },
+  { k: 'grower', t: 'Grower' },
+  { k: 'packing', t: 'Packing' },
+  { k: 'variety', t: 'Variety' },
+  { k: 'size', t: 'Size' },
+  { k: 'label', t: 'Label' },
+];
+const QLTY_DEFECTS = [
+  ['bajoCalibre', 'Undersize'],
+  ['bruises', 'Bruises'],
+  ['cracking', 'Cracking'],
+  ['decay', 'Decay'],
+  ['insect', 'Insect damage'],
+  ['machucon', 'Crush'],
+  ['mechanical', 'Mechanical damage'],
+  ['mold', 'Mold'],
+  ['noStems', 'No Stems'],
+  ['pitting', 'Pitting'],
+  ['sensitive', 'Sensitive'],
+  ['soft', 'Soft'],
+  ['stemless', 'Stemless'],
+  ['sunburn', 'Sunburn'],
+  ['wounds', 'Wounds'],
+];
+const QLTY_PARAMS = [
+  ['color', 'Color'],
+  ['brix', 'Brix'],
+  ['durofel', 'Durofel'],
+];
+const QLTY_FIRM = [
+  ['extreme', 'Extremely Firm >75'],
+  ['firm', 'Firm >70–75'],
+  ['sensitive', 'Sensitive >65–70'],
+  ['soft', 'Soft ≤65'],
+];
+
+const QLTY_GROUPS = [
+  { k: 'variety', t: 'Variety' },
+  { k: 'grower', t: 'Grower' },
+  { k: 'packing', t: 'Packing' },
+  { k: 'label', t: 'Label' },
+  { k: 'defect', t: 'Defects' },
+  { k: 'param', t: 'Parameters' },
+];
+
+function qltyTransportLabel(t) {
+  return t === 'A' ? 'Air' : t === 'M' ? 'Sea' : (t || '');
+}
+function qltyFold(s) {
+  return String(s || '').trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+}
+function qltyDefectPct(r, k) {
+  const d = r.defects || {};
+  if (k === 'soft') return (Number(d.soft) || 0) + (Number(d.blando) || 0);
+  return Number(d[k]) || 0;
+}
+function qltyFirmShares(list) {
+  const weights = { extreme: 0, firm: 0, sensitive: 0, soft: 0 };
+  let w = 0;
+  for (const r of list) {
+    if (r.durofel == null || r.durofel === '') continue;
+    const d = Number(r.durofel);
+    if (!Number.isFinite(d)) continue;
+    const wt = qltyWeight(r);
+    w += wt;
+    if (d > 75) weights.extreme += wt;
+    else if (d > 70) weights.firm += wt;
+    else if (d > 65) weights.sensitive += wt;
+    else weights.soft += wt;
+  }
+  return {
+    w,
+    pct: k => (w ? weights[k] / w * 100 : 0),
+    avg: qltyWavg(list, r => r.durofel == null || !Number.isFinite(Number(r.durofel)) ? null : Number(r.durofel)),
+  };
+}
+function qltyDisplay(raws) {
+  const counts = new Map();
+  for (const r of raws) {
+    const t = String(r || '').trim();
+    if (!t) continue;
+    counts.set(t, (counts.get(t) || 0) + 1);
+  }
+  const items = [...counts.entries()];
+  if (!items.length) return '—';
+  const mixed = items.filter(([t]) => /[a-z]/.test(t) && /[A-Z]/.test(t));
+  const pool = mixed.length ? mixed : items;
+  pool.sort((a, b) => b[1] - a[1] || b[0].length - a[0].length);
+  return pool[0][0];
+}
+function qltyStoreKey(dim, raw) {
+  if (!raw) return '';
+  if (dim === 'shipment' || dim === 'grower' || dim === 'transport') return raw;
+  return qltyFold(raw);
+}
+function qltyOpt(row, k) {
+  if (k === 'shipment') return row.shipment || '';
+  if (k === 'city') return row.city || '';
+  if (k === 'receiver') return row.receiver || '';
+  if (k === 'transport') return row.transport || '';
+  if (k === 'grower') return row.growerCode || '';
+  if (k === 'packing') return row.packing || '';
+  if (k === 'variety') return row.variety || '';
+  if (k === 'size') return row.size || '';
+  if (k === 'label') return row.label || '';
+  return '';
+}
+function qltyOptLabel(k, value, rows) {
+  if (!value) return '—';
+  if (k === 'transport') return qltyTransportLabel(value);
+  if (k === 'shipment') {
+    const name = rows.find(r => r.shipment === value && r.vesselName)?.vesselName || '';
+    return name ? `${value} · ${name}` : value;
+  }
+  if (k === 'grower') {
+    const name = rows.find(r => r.growerCode === value && r.growerName)?.growerName || '';
+    return name ? `${value} · ${name}` : value;
+  }
+  return value;
+}
+function fmtPct(n) {
+  if (n == null || !Number.isFinite(Number(n))) return '—';
+  const x = Number(n);
+  const tenth = Math.round(x * 10) / 10;
+  if (x > 0 && tenth === 0) {
+    const hundredth = Math.round(x * 100) / 100;
+    return (hundredth === 0 ? '<0.01' : hundredth.toFixed(2)) + '%';
+  }
+  return (Number.isInteger(tenth) ? String(tenth) : tenth.toFixed(1)) + '%';
+}
+function fmtNum(n) {
+  if (n == null || !Number.isFinite(Number(n))) return '—';
+  const r = Math.round(Number(n) * 10) / 10;
+  return Number.isInteger(r) ? String(r) : r.toFixed(1);
+}
+function qltyWeight(row) {
+  const n = Number(row.fruits);
+  return n > 0 ? n : 1;
+}
+function qltyWavg(rows, pick) {
+  let vsum = 0, wsum = 0, n = 0;
+  for (const r of rows) {
+    const v = pick(r);
+    if (v == null || !Number.isFinite(v)) continue;
+    const w = qltyWeight(r);
+    vsum += v * w;
+    wsum += w;
+    n++;
+  }
+  if (!n || !wsum) return null;
+  return vsum / wsum;
+}
+function qltyColor(rows) {
+  const vals = rows.map(r => String(r.colorNote || '').trim()).filter(Boolean);
+  if (!vals.length) return '—';
+  const nums = vals.map(v => Number(String(v).replace(',', '.')));
+  if (nums.every(n => Number.isFinite(n))) {
+    return fmtNum(qltyWavg(rows.filter(r => String(r.colorNote || '').trim()), r => Number(String(r.colorNote).replace(',', '.'))));
+  }
+  const uniq = [...new Set(vals)];
+  return uniq.slice(0, 4).join(' · ') + (uniq.length > 4 ? '…' : '');
+}
+function qltyExporterNames() {
+  const names = new Set(qltyFirmRows.map(r => String(r.exporter || '').trim().toUpperCase()).filter(Boolean));
+  names.add('GESEX');
+  return [...names].sort((a, b) => (a === 'GESEX' ? -1 : b === 'GESEX' ? 1 : a.localeCompare(b)));
+}
+function qltySelectedExporters() {
+  const known = qltyExporterNames();
+  const picked = [...qltyExporter].map(s => String(s).trim().toUpperCase()).filter(n => known.includes(n));
+  return picked.length ? picked : ['GESEX'];
+}
+function qltyExporterMode() {
+  const names = qltySelectedExporters();
+  if (names.length >= 2) return 'compare';
+  if (names.length === 1 && names[0] !== 'GESEX') return 'other';
+  return 'gesex';
+}
+function qltyVisibleDims() {
+  const keep = ['shipment', 'city', 'transport', 'variety', 'size', 'label'];
+  if (qltyExporterMode() === 'gesex') return QLTY_DIMS;
+  return QLTY_DIMS.filter(d => keep.includes(d.k));
+}
+function qltyChartGroups() {
+  if (qltyExporterMode() === 'gesex') return QLTY_GROUPS;
+  return [
+    { k: 'variety', t: 'Variety' },
+    { k: 'label', t: 'Label' },
+    { k: 'param', t: 'Parameters' },
+  ];
+}
+function qltyFirmFiltered(exporters) {
+  const mode = qltyExporterMode();
+  const want = new Set((exporters || qltySelectedExporters()).map(s => qltyFold(s)));
+  const dims = qltyVisibleDims();
+  const qShips = new Set(qltyRows.filter(r => {
+    for (const d of dims) {
+      if (d.k === 'packing' || d.k === 'receiver') continue;
+      const picked = qltyPick[d.k];
+      if (!picked || !picked.size) continue;
+      const v = qltyStoreKey(d.k, qltyOpt(r, d.k)) || '__empty__';
+      if (!picked.has(v)) return false;
+    }
+    const packing = qltyPick.packing;
+    const receiver = qltyPick.receiver;
+    if (mode === 'gesex' && packing?.size) {
+      const v = qltyStoreKey('packing', qltyOpt(r, 'packing')) || '__empty__';
+      if (!packing.has(v)) return false;
+    }
+    if (mode === 'gesex' && receiver?.size) {
+      const v = qltyStoreKey('receiver', qltyOpt(r, 'receiver')) || '__empty__';
+      if (!receiver.has(v)) return false;
+    }
+    return true;
+  }).map(r => String(r.shipment || '').trim().toUpperCase()));
+  const limitByQuality = mode === 'gesex' && ((qltyPick.packing && qltyPick.packing.size) || (qltyPick.receiver && qltyPick.receiver.size));
+  return qltyFirmRows.filter(r => {
+    if (!want.has(qltyFold(r.exporter))) return false;
+    const day = String(r.date || '').slice(0, 10);
+    if (mode !== 'other') {
+      if ((qltyFrom || qltyTo) && !day) return false;
+      if (qltyFrom && day < qltyFrom) return false;
+      if (qltyTo && day > qltyTo) return false;
+    }
+    const probe = {
+      shipment: r.shipment || '',
+      city: r.city || '',
+      transport: r.transport || '',
+      variety: r.variety || '',
+      size: r.size || '',
+      label: r.label || '',
+      grower: r.growerCode || '',
+    };
+    for (const d of dims) {
+      if (!probe.hasOwnProperty(d.k)) continue;
+      const picked = qltyPick[d.k];
+      if (!picked || !picked.size) continue;
+      const raw = probe[d.k];
+      const key = (d.k === 'shipment' || d.k === 'grower' || d.k === 'transport') ? raw : qltyFold(raw);
+      if (!picked.has(key || '__empty__')) return false;
+    }
+    if (limitByQuality && !qShips.has(String(r.shipment || '').trim().toUpperCase())) return false;
+    return true;
+  });
+}
+function qltyFiltered() {
+  return qltyRows.filter(r => {
+    const day = String(r.date || '').slice(0, 10);
+    if ((qltyFrom || qltyTo) && !day) return false;
+    if (qltyFrom && day < qltyFrom) return false;
+    if (qltyTo && day > qltyTo) return false;
+    for (const d of QLTY_DIMS) {
+      const picked = qltyPick[d.k];
+      if (!picked || !picked.size) continue;
+      const v = qltyStoreKey(d.k, qltyOpt(r, d.k)) || '__empty__';
+      if (!picked.has(v)) return false;
+    }
+    return true;
+  });
+}
+function qltyBtnLabel(d) {
+  if (d.k === 'date') {
+    if (qltyFrom && qltyTo) return `${fmt(qltyFrom)} – ${fmt(qltyTo)}`;
+    if (qltyFrom) return `From ${fmt(qltyFrom)}`;
+    if (qltyTo) return `To ${fmt(qltyTo)}`;
+    return 'Date';
+  }
+  if (d.k === 'defect') return qltyDefectOn.size ? `Defects · ${qltyDefectOn.size}` : 'Defects';
+  if (d.k === 'param') return qltyParamOn.size ? `Parameters · ${qltyParamOn.size}` : 'Parameters';
+  if (d.k === 'exporter') {
+    const names = qltySelectedExporters();
+    const custom = names.length !== 1 || names[0] !== 'GESEX';
+    return custom ? `Exporter · ${names.length}` : 'Exporter';
+  }
+  const n = qltyPick[d.k]?.size || 0;
+  return n ? `${d.t} · ${n}` : d.t;
+}
+function qltyOptionRaws(dim) {
+  const mode = qltyExporterMode();
+  const fromQuality = mode === 'gesex' ? qltyRows.map(r => qltyOpt(r, dim)) : [];
+  const firmDims = new Set(['shipment', 'city', 'transport', 'variety', 'size', 'label', 'grower']);
+  if (!firmDims.has(dim)) return fromQuality;
+  const want = new Set(qltySelectedExporters().map(qltyFold));
+  const extra = qltyFirmRows.filter(r => want.has(qltyFold(r.exporter))).map(r => {
+    if (dim === 'grower') return r.growerCode || '';
+    if (dim === 'shipment') return r.shipment || '';
+    if (dim === 'city') return r.city || '';
+    if (dim === 'transport') return r.transport || '';
+    if (dim === 'variety') return r.variety || '';
+    if (dim === 'size') return r.size || '';
+    if (dim === 'label') return r.label || '';
+    return '';
+  });
+  return mode === 'gesex' ? [...fromQuality, ...extra] : extra;
+}
+function qltyOptions(dim) {
+  const buckets = new Map();
+  for (const raw of qltyOptionRaws(dim)) {
+    const key = qltyStoreKey(dim, raw) || '__empty__';
+    if (!buckets.has(key)) buckets.set(key, []);
+    buckets.get(key).push(raw);
+  }
+  return [...buckets.entries()].map(([key, raws]) => {
+    let label = '—';
+    if (key !== '__empty__') {
+      if (dim === 'transport') label = qltyTransportLabel(raws[0]) || raws[0];
+      else if (dim === 'shipment' || dim === 'grower') label = qltyOptLabel(dim, raws[0], qltyRows);
+      else label = qltyDisplay(raws);
+    }
+    return { key, label };
+  }).sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: 'base' }));
+}
+function qltyMatchQuery(label, q) {
+  const query = qltyFold(q);
+  if (!query) return true;
+  const name = qltyFold(label);
+  if (name.includes(query)) return true;
+  const initials = name.split(/[^a-z0-9]+/).filter(Boolean).map(w => w[0]).join('');
+  return initials.startsWith(query);
+}
+function renderQltyFilters() {
+  const box = $('#qltyFilters');
+  if (!box) return;
+  const mode = qltyExporterMode();
+  const dims = [{ k: 'exporter', t: 'Exporter' }];
+  if (mode !== 'other') dims.push({ k: 'date', t: 'Date' });
+  dims.push(...qltyVisibleDims());
+  if (mode === 'gesex') dims.push({ k: 'defect', t: 'Defects' });
+  dims.push({ k: 'param', t: 'Parameters' });
+  box.innerHTML = dims.map(d => {
+    const exporterCustom = d.k === 'exporter' && !(qltySelectedExporters().length === 1 && qltySelectedExporters()[0] === 'GESEX');
+    const picked = d.k === 'exporter' ? exporterCustom : d.k === 'date' ? !!(qltyFrom || qltyTo) : d.k === 'defect' ? qltyDefectOn.size > 0 : d.k === 'param' ? qltyParamOn.size > 0 : (qltyPick[d.k]?.size || 0) > 0;
+    const on = qltyOpen === d.k ? ' on' : '';
+    const has = picked ? ' has' : '';
+    return `<button type="button" class="qlty-fbtn${on}${has}" data-qlty-filter="${d.k}">${esc(qltyBtnLabel(d))}</button>`;
+  }).join('') + '<button type="button" class="btn ghost" id="qltyClear">Clear filters</button>';
+}
+function qltyClosePop() {
+  qltyOpen = '';
+  const pop = $('#qltyPop');
+  if (pop) { pop.hidden = true; pop.innerHTML = ''; }
+  renderQltyFilters();
+}
+function qltyEnsurePop() {
+  let pop = $('#qltyPop');
+  if (!pop) {
+    pop = document.createElement('div');
+    pop.id = 'qltyPop';
+    pop.className = 'qlty-pop';
+    pop.hidden = true;
+    document.body.appendChild(pop);
+  }
+  return pop;
+}
+function qltyPlacePop(btn) {
+  const pop = qltyEnsurePop();
+  const r = btn.getBoundingClientRect();
+  const width = 300;
+  pop.hidden = false;
+  pop.style.top = `${Math.min(r.bottom + 6, Math.max(8, window.innerHeight - 380))}px`;
+  pop.style.left = `${Math.min(r.left, Math.max(8, window.innerWidth - width - 8))}px`;
+}
+function qltyOpenFilter(key, btn) {
+  if (qltyOpen === key) { qltyClosePop(); return; }
+  qltyOpen = key;
+  const pop = qltyEnsurePop();
+  const actions = `<div class="qlty-pop-actions"><button type="button" class="btn ghost" id="qltyPopClear">Clear filter</button><button type="button" class="btn ghost" id="qltyPopAll">Select all</button></div>`;
+  if (key === 'date') {
+    pop.innerHTML = `<label class="qlty-date">From<input id="qltyFrom" type="date" value="${esc(qltyFrom)}"></label><label class="qlty-date">To<input id="qltyTo" type="date" value="${esc(qltyTo)}"></label>${actions}`;
+  } else if (key === 'defect') {
+    const opts = QLTY_DEFECTS.map(([k, label]) => {
+      const on = qltyDefectOn.has(k) ? ' checked' : '';
+      return `<label class="qlty-opt" data-label="${esc(label)}"><input type="checkbox" data-qlty-defect="${esc(k)}"${on}>${esc(label)}</label>`;
+    }).join('');
+    pop.innerHTML = `<input id="qltyFind" type="search" placeholder="Type to find" autocomplete="off"><div class="qlty-opt-list">${opts}</div>${actions}`;
+  } else if (key === 'exporter') {
+    const opts = qltyExporterNames().map(name => {
+      const on = qltyExporter.has(name) ? ' checked' : '';
+      return `<label class="qlty-opt" data-label="${esc(name)}"><input type="checkbox" data-qlty-exporter="${esc(name)}"${on}>${esc(name)}</label>`;
+    }).join('');
+    pop.innerHTML = `<input id="qltyFind" type="search" placeholder="Type to find" autocomplete="off"><div class="qlty-opt-list">${opts}</div>${actions}`;
+  } else if (key === 'param') {
+    const params = qltyExporterMode() === 'gesex' ? QLTY_PARAMS : QLTY_PARAMS.filter(([k]) => k === 'durofel');
+    const opts = params.map(([k, label]) => {
+      const on = qltyParamOn.has(k) ? ' checked' : '';
+      return `<label class="qlty-opt" data-label="${esc(label)}"><input type="checkbox" data-qlty-param="${esc(k)}"${on}>${esc(label)}</label>`;
+    }).join('');
+    pop.innerHTML = `<input id="qltyFind" type="search" placeholder="Type to find" autocomplete="off"><div class="qlty-opt-list">${opts}</div>${actions}`;
+  } else {
+    const picked = qltyPick[key] || new Set();
+    const opts = qltyOptions(key).map(o => {
+      const on = picked.has(o.key) ? ' checked' : '';
+      return `<label class="qlty-opt" data-label="${esc(o.label)}"><input type="checkbox" data-qlty-val="${esc(o.key)}"${on}>${esc(o.label)}</label>`;
+    }).join('');
+    pop.innerHTML = `<input id="qltyFind" type="search" placeholder="Type to find" autocomplete="off"><div class="qlty-opt-list">${opts}</div>${actions}`;
+  }
+  pop.dataset.dim = key;
+  qltyPlacePop(btn);
+  renderQltyFilters();
+  $('#qltyFind')?.focus();
+}
+function qltyFilterClearOne() {
+  const dim = $('#qltyPop')?.dataset.dim;
+  if (!dim) return;
+  if (dim === 'date') {
+    qltyFrom = '';
+    qltyTo = '';
+    const from = $('#qltyFrom');
+    const to = $('#qltyTo');
+    if (from) from.value = '';
+    if (to) to.value = '';
+  } else if (dim === 'defect') {
+    qltyDefectOn.clear();
+    $('#qltyPop')?.querySelectorAll('[data-qlty-defect]').forEach(el => { el.checked = false; });
+  } else if (dim === 'param') {
+    qltyParamOn.clear();
+    $('#qltyPop')?.querySelectorAll('[data-qlty-param]').forEach(el => { el.checked = false; });
+  } else if (dim === 'exporter') {
+    qltyExporter.clear();
+    qltyExporter.add('GESEX');
+    if (!qltyChartGroups().some(g => g.k === qltyGroup)) qltyGroup = 'variety';
+    $('#qltyPop')?.querySelectorAll('[data-qlty-exporter]').forEach(el => { el.checked = el.dataset.qltyExporter === 'GESEX'; });
+    qltyDropHiddenPicks();
+  } else {
+    qltyPick[dim]?.clear();
+    $('#qltyPop')?.querySelectorAll('[data-qlty-val]').forEach(el => { el.checked = false; });
+  }
+  renderQltyFilters();
+  renderQltyResults();
+}
+function qltyFilterSelectAll() {
+  const dim = $('#qltyPop')?.dataset.dim;
+  if (!dim) return;
+  if (dim === 'date') {
+    const days = [...qltyRows, ...qltyFirmRows].map(r => String(r.date || '').slice(0, 10)).filter(Boolean).sort();
+    if (!days.length) return;
+    qltyFrom = days[0];
+    qltyTo = days[days.length - 1];
+    const from = $('#qltyFrom');
+    const to = $('#qltyTo');
+    if (from) from.value = qltyFrom;
+    if (to) to.value = qltyTo;
+  } else if (dim === 'defect') {
+    for (const [k] of QLTY_DEFECTS) qltyDefectOn.add(k);
+    $('#qltyPop')?.querySelectorAll('[data-qlty-defect]').forEach(el => { el.checked = true; });
+  } else if (dim === 'param') {
+    const params = qltyExporterMode() === 'gesex' ? QLTY_PARAMS : QLTY_PARAMS.filter(([k]) => k === 'durofel');
+    for (const [k] of params) qltyParamOn.add(k);
+    qltyGroup = 'param';
+    $('#qltyPop')?.querySelectorAll('[data-qlty-param]').forEach(el => { el.checked = true; });
+  } else if (dim === 'exporter') {
+    qltyExporter.clear();
+    for (const name of qltyExporterNames()) qltyExporter.add(name);
+    $('#qltyPop')?.querySelectorAll('[data-qlty-exporter]').forEach(el => { el.checked = true; });
+    qltyDropHiddenPicks();
+    qltyGroup = 'param';
+  } else {
+    if (!qltyPick[dim]) qltyPick[dim] = new Set();
+    for (const o of qltyOptions(dim)) qltyPick[dim].add(o.key);
+    if (QLTY_SPLIT_DIMS.includes(dim) && qltyPick[dim].size >= 2) qltyCompareBy = dim;
+    $('#qltyPop')?.querySelectorAll('[data-qlty-val]').forEach(el => { el.checked = true; });
+  }
+  renderQltyFilters();
+  renderQltyResults();
+}
+function qltyDropHiddenPicks() {
+  const mode = qltyExporterMode();
+  if (mode === 'gesex') return;
+  qltyDefectOn.clear();
+  qltyParamOn.delete('color');
+  qltyParamOn.delete('brix');
+  const keep = new Set(qltyVisibleDims().map(d => d.k));
+  for (const k of Object.keys(qltyPick)) {
+    if (!keep.has(k)) qltyPick[k].clear();
+  }
+  if (mode === 'other') {
+    qltyFrom = '';
+    qltyTo = '';
+  }
+}
+function qltyResetFilters() {
+  qltyFrom = '';
+  qltyTo = '';
+  qltyDefectOn.clear();
+  qltyParamOn.clear();
+  qltyExporter.clear();
+  qltyExporter.add('GESEX');
+  qltyGroup = 'variety';
+  qltyLineOpen = '';
+  qltyRollup = 'avg';
+  qltyCompareBy = '';
+  for (const k of Object.keys(qltyPick)) qltyPick[k].clear();
+  qltyClosePop();
+  renderQltyResults();
+}
+function qltyColorAvg(rows) {
+  return qltyWavg(rows, r => {
+    const raw = String(r.colorNote || '').trim();
+    if (!raw) return null;
+    const n = Number(raw.replace(',', '.'));
+    return Number.isFinite(n) ? n : null;
+  });
+}
+function qltyAvgLine(key, label, value, max, expandable, asPct) {
+  const n = Number(value);
+  const w = Number.isFinite(n) && max > 0 ? Math.max(0, Math.min(100, (n / max) * 100)) : 0;
+  const open = expandable && qltyLineOpen === key;
+  const cls = expandable ? `qlty-bar-row hit${open ? ' open' : ''}` : 'qlty-bar-row';
+  const tag = expandable ? 'button' : 'div';
+  const type = expandable ? ' type="button"' : '';
+  const attr = expandable ? ` data-qlty-line="${esc(key)}"` : '';
+  const text = asPct ? fmtPct(Number.isFinite(n) ? n : null) : fmtNum(Number.isFinite(n) ? n : null);
+  return `<${tag} class="${cls}"${type}${attr}><span title="${esc(label)}">${esc(label)}</span><div class="qlty-bar-track"><div class="qlty-bar-fill" style="width:${w}%"></div></div><b>${esc(text)}</b></${tag}>`;
+}
+function qltyMultiDims() {
+  const visible = new Set(qltyVisibleDims().map(d => d.k));
+  return QLTY_SPLIT_DIMS.filter(k => visible.has(k) && (qltyPick[k]?.size || 0) >= 2);
+}
+function qltyCompareDim() {
+  if (qltyRollup !== 'compare') return '';
+  if (qltyGroup !== 'param' && qltyGroup !== 'defect') return '';
+  const dims = qltyMultiDims();
+  if (!dims.length) return '';
+  return dims.includes(qltyCompareBy) ? qltyCompareBy : dims[0];
+}
+function qltyRollupControls() {
+  if ((qltyGroup !== 'param' && qltyGroup !== 'defect') || !qltyMultiDims().length) return '';
+  const dims = qltyMultiDims();
+  const roll = `<div class="qlty-group"><span>Selected</span><button type="button" class="qlty-fbtn${qltyRollup !== 'compare' ? ' on' : ''}" data-qlty-rollup="avg">Average</button><button type="button" class="qlty-fbtn${qltyRollup === 'compare' ? ' on' : ''}" data-qlty-rollup="compare">Compare</button></div>`;
+  if (qltyRollup !== 'compare' || dims.length < 2) return roll;
+  const by = qltyCompareDim();
+  const chips = dims.map(k => {
+    const t = QLTY_DIMS.find(d => d.k === k)?.t || k;
+    return `<button type="button" class="qlty-fbtn${k === by ? ' on' : ''}" data-qlty-compare="${k}">${esc(t)}</button>`;
+  }).join('');
+  return `${roll}<div class="qlty-group"><span>Compare by</span>${chips}</div>`;
+}
+function qltySplitName(dim, key, list) {
+  if (!key || key === '__empty__') return '—';
+  if (dim === 'grower') return qltyOptLabel('grower', key, list.length ? list : qltyRows);
+  if (list.length) return qltyDisplay(list.map(r => qltyOpt(r, dim)));
+  return qltyOptions(dim).find(o => o.key === key)?.label || key;
+}
+function qltyCompareGroups(rows, dim) {
+  const picked = [...(qltyPick[dim] || [])];
+  const buckets = new Map(picked.map(k => [k, []]));
+  for (const r of rows) {
+    const key = qltyStoreKey(dim, qltyOpt(r, dim)) || '__empty__';
+    if (!buckets.has(key)) continue;
+    buckets.get(key).push(r);
+  }
+  return picked.map(key => {
+    const list = buckets.get(key) || [];
+    return { key, list, name: qltySplitName(dim, key, list) };
+  });
+}
+function qltyFirmRaw(r, dim) {
+  if (dim === 'grower') return r.growerCode || '';
+  if (dim === 'variety') return r.variety || '';
+  if (dim === 'size') return r.size || '';
+  if (dim === 'label') return r.label || '';
+  if (dim === 'packing') return '';
+  return '';
+}
+function qltyFirmForGroup(dim, group) {
+  const firms = qltyFirmFiltered();
+  if (dim === 'packing') {
+    const ships = new Set(group.list.map(r => String(r.shipment || '').trim().toUpperCase()));
+    return firms.filter(r => ships.has(String(r.shipment || '').trim().toUpperCase()));
+  }
+  return firms.filter(r => (qltyStoreKey(dim, qltyFirmRaw(r, dim)) || '__empty__') === group.key);
+}
+function qltyDefectDetail(list, defects) {
+  const bars = defects.map(([k, label]) => {
+    const p = qltyWavg(list, r => qltyDefectPct(r, k)) || 0;
+    const w = Math.max(0, Math.min(100, p));
+    return `<div class="qlty-bar-row"><span title="${esc(label)}">${esc(label)}</span><div class="qlty-bar-track"><div class="qlty-bar-fill" style="width:${w}%"></div></div><b>${esc(fmtPct(p))}</b></div>`;
+  }).join('');
+  const body = defects.map(([k, label]) => `<tr><td class="qlty-name">${esc(label)}</td><td class="num">${esc(fmtPct(qltyWavg(list, r => qltyDefectPct(r, k)) || 0))}</td></tr>`).join('');
+  return `<div class="qlty-line-detail"><div class="qlty-bars">${bars}</div><div class="qlty-table-wrap"><table class="qlty-table"><thead><tr><th>Defect</th><th>%</th></tr></thead><tbody>${body}</tbody></table></div></div>`;
+}
+function qltyFirmDetail(firm) {
+  const bars = QLTY_FIRM.map(([k, label]) => {
+    const p = firm.pct(k);
+    const w = Math.max(0, Math.min(100, p));
+    return `<div class="qlty-bar-row"><span title="${esc(label)}">${esc(label)}</span><div class="qlty-bar-track"><div class="qlty-bar-fill" style="width:${w}%"></div></div><b>${esc(fmtPct(p))}</b></div>`;
+  }).join('');
+  const body = QLTY_FIRM.map(([k, label]) => `<tr><td class="qlty-name">${esc(label)}</td><td class="num">${esc(fmtPct(firm.pct(k)))}</td></tr>`).join('');
+  return `<div class="qlty-line-detail"><div class="qlty-bars">${bars}</div><div class="qlty-table-wrap"><table class="qlty-table"><thead><tr><th>Firmness</th><th>%</th></tr></thead><tbody>${body}</tbody></table></div></div>`;
+}
+function qltyFirmForQuality(list) {
+  const firms = qltyFirmFiltered();
+  if (!list?.length || qltyGroup === 'defect') return firms;
+  if (qltyGroup === 'grower') {
+    const code = list[0].growerCode || '';
+    return firms.filter(r => r.growerCode === code);
+  }
+  if (qltyGroup === 'variety') {
+    const key = qltyFold(list[0].variety);
+    return firms.filter(r => qltyFold(r.variety) === key);
+  }
+  if (qltyGroup === 'label') {
+    const key = qltyFold(list[0].label);
+    return firms.filter(r => qltyFold(r.label) === key);
+  }
+  if (qltyGroup === 'packing') {
+    const ships = new Set(list.map(r => String(r.shipment || '').trim().toUpperCase()));
+    return firms.filter(r => ships.has(String(r.shipment || '').trim().toUpperCase()));
+  }
+  return firms;
+}
+function renderQltyOutside() {
+  const host = $('#qltyResults');
+  if (!host) return;
+  const mode = qltyExporterMode();
+  const firms = qltyFirmFiltered();
+  const count = $('#qltyCount');
+  if (count) count.textContent = `${firms.length} firmness reading${firms.length === 1 ? '' : 's'}`;
+  const switches = qltyChartGroups().map(g => `<button type="button" class="qlty-fbtn${g.k === qltyGroup ? ' on' : ''}" data-qlty-group="${g.k}">${esc(g.t)}</button>`).join('');
+  const names = qltySelectedExporters();
+  if (!firms.length) {
+    host.innerHTML = `<p class="qlty-empty">No Random Batch firmness readings match these filters.</p><div class="qlty-group"><span>Chart</span>${switches}</div>`;
+    return;
+  }
+  const note = 'Durofel readings are Random Batch only, one row per measurement. Each line is that exporter’s average on a scale of 100. Press a line to see Extremely Firm, Firm, Sensitive and Soft.';
+  if (qltyGroup === 'param') {
+    const dim = qltyCompareDim();
+    let blocks;
+    if (dim) {
+      const manyEx = names.length > 1;
+      blocks = [];
+      for (const key of (qltyPick[dim] || [])) {
+        for (const name of names) {
+          const list = qltyFirmFiltered([name]).filter(r => (qltyStoreKey(dim, qltyFirmRaw(r, dim)) || '__empty__') === key);
+          const piece = list.length ? qltyDisplay(list.map(r => qltyFirmRaw(r, dim))) : (qltyOptions(dim).find(o => o.key === key)?.label || key);
+          blocks.push({ key: `${key}|${qltyFold(name)}`, name: manyEx ? `${piece} · ${name}` : piece, list, firm: qltyFirmShares(list) });
+        }
+      }
+      blocks.sort((a, b) => (b.firm.avg || 0) - (a.firm.avg || 0) || b.list.length - a.list.length);
+    } else {
+      blocks = names.map(name => {
+        const list = qltyFirmFiltered([name]);
+        return { key: name, name, list, firm: qltyFirmShares(list) };
+      });
+    }
+    const many = !dim && blocks.length > 1;
+    const keys = blocks.map(b => (dim || many) ? b.key : 'durofel');
+    if (qltyLineOpen && !keys.includes(qltyLineOpen)) qltyLineOpen = '';
+    const bars = blocks.map(b => {
+      const key = (dim || many) ? b.key : 'durofel';
+      const label = (dim || many) ? b.name : 'Durofel';
+      const line = qltyAvgLine(key, label, b.firm.avg, 100, true);
+      return line + (qltyLineOpen === key ? qltyFirmDetail(b.firm) : '');
+    }).join('');
+    const headName = dim ? (QLTY_DIMS.find(d => d.k === dim)?.t || 'Item') : 'Exporter';
+    const body = blocks.map(b => `<tr><td class="qlty-name">${esc(b.name)}</td><td class="num">${b.list.length}</td><td class="num">${esc(fmtNum(b.firm.avg))}</td></tr>`).join('');
+    host.innerHTML = `
+      <p class="qlty-note">${esc(note)}${many ? ' Shared filters apply to every exporter. Grower is averaged in.' : ''}${dim ? ' Compare shows each selected item. Average pools them into one line.' : ''}</p>
+      <div class="qlty-group"><span>Chart</span>${switches}</div>
+      ${qltyRollupControls()}
+      <h4 class="qlty-h">Durofel</h4>
+      <div class="qlty-bars">${bars}</div>
+      <div class="qlty-table-wrap"><table class="qlty-table"><thead><tr><th>${esc(headName)}</th><th>Readings</th><th>Durofel</th></tr></thead><tbody>${body}</tbody></table></div>`;
+    return;
+  }
+  const buckets = new Map();
+  for (const r of firms) {
+    const raw = qltyGroup === 'label' ? r.label : r.variety;
+    const key = `${qltyFold(raw)}|${qltyFold(r.exporter)}`;
+    if (!buckets.has(key)) buckets.set(key, []);
+    buckets.get(key).push(r);
+  }
+  const ranked = [...buckets.values()].map(list => {
+    const firm = qltyFirmShares(list);
+    const piece = qltyDisplay(list.map(r => qltyGroup === 'label' ? r.label : r.variety));
+    const name = mode === 'compare' ? `${piece} · ${list[0].exporter}` : piece;
+    return { name, list, firm };
+  }).sort((a, b) => (b.firm.avg || 0) - (a.firm.avg || 0) || b.list.length - a.list.length);
+  const bars = ranked.map(g => {
+    const w = Math.max(0, Math.min(100, g.firm.avg || 0));
+    return `<div class="qlty-bar-row"><span title="${esc(g.name)}">${esc(g.name)}</span><div class="qlty-bar-track"><div class="qlty-bar-fill" style="width:${w}%"></div></div><b>${esc(fmtNum(g.firm.avg))}</b></div>`;
+  }).join('');
+  const body = ranked.map(g => `<tr><td class="qlty-name">${esc(g.name)}</td><td class="num">${g.list.length}</td><td class="num">${esc(fmtNum(g.firm.avg))}</td>${QLTY_FIRM.map(([k]) => `<td class="num">${esc(fmtPct(g.firm.pct(k)))}</td>`).join('')}</tr>`).join('');
+  const groupTitle = qltyGroup === 'label' ? 'Label' : 'Variety';
+  host.innerHTML = `
+    <p class="qlty-note">${esc(note)}</p>
+    <div class="qlty-group"><span>Chart</span>${switches}</div>
+    <h4 class="qlty-h">Durofel by ${esc(groupTitle.toLowerCase())}</h4>
+    <div class="qlty-bars">${bars}</div>
+    <div class="qlty-table-wrap"><table class="qlty-table"><thead><tr><th>${esc(groupTitle)}</th><th>Readings</th><th>Durofel</th>${QLTY_FIRM.map(([, l]) => `<th>${esc(l)}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>`;
+}
+function renderQltyResults() {
+  const host = $('#qltyResults');
+  if (!host) return;
+  const mode = qltyExporterMode();
+  const allowed = new Set(qltyChartGroups().map(g => g.k));
+  if (!allowed.has(qltyGroup)) qltyGroup = mode === 'gesex' ? 'variety' : 'param';
+  if (mode !== 'gesex') {
+    renderQltyOutside();
+    return;
+  }
+  const rows = qltyFiltered();
+  const firmAll = qltyFirmShares(qltyFirmFiltered());
+  const count = $('#qltyCount');
+  if (count) count.textContent = `${qltyRows.length} sample${qltyRows.length === 1 ? '' : 's'} · ${firmAll.w} firmness reading${firmAll.w === 1 ? '' : 's'}`;
+  if (!qltyRows.length && !qltyFirmRows.length) {
+    host.innerHTML = '<p class="qlty-empty">No quality samples yet. Use Attach Excel to add the first file.</p>';
+    return;
+  }
+  if (!rows.length) {
+    host.innerHTML = '<p class="qlty-empty">No samples match these filters.</p>';
+    return;
+  }
+  const useDefects = qltyDefectOn.size
+    ? QLTY_DEFECTS.filter(([k]) => qltyDefectOn.has(k))
+    : (() => {
+      const shown = QLTY_DEFECTS.filter(([k]) => rows.some(r => qltyDefectPct(r, k) > 0));
+      return shown.length ? shown : QLTY_DEFECTS;
+    })();
+  const metricOf = r => useDefects.reduce((s, [k]) => s + qltyDefectPct(r, k), 0);
+  const brix = qltyWavg(rows, r => r.brix == null ? null : Number(r.brix));
+  const duro = firmAll.avg;
+  const total = qltyWavg(rows, metricOf);
+  const fruit = rows.reduce((s, r) => s + (Number(r.fruits) || 0), 0);
+  const metricName = qltyDefectOn.size === 1
+    ? (QLTY_DEFECTS.find(([k]) => qltyDefectOn.has(k))?.[1] || 'Defect')
+    : qltyDefectOn.size > 1 ? 'Selected defects' : 'Total defects';
+  const cards = [
+    ['Samples', String(rows.length)],
+    ['Fruit checked', fruit ? String(fruit) : '—'],
+    ['Brix', fmtNum(brix)],
+    ['Durofel', fmtNum(duro)],
+    ['Color note', qltyColor(rows)],
+    [metricName, fmtPct(total)],
+  ].map(([t, v]) => `<div class="qlty-card"><span>${esc(t)}</span><b>${esc(v)}</b></div>`).join('');
+  const groupTitle = QLTY_GROUPS.find(g => g.k === qltyGroup)?.t || 'Variety';
+  const switches = qltyChartGroups().map(g => `<button type="button" class="qlty-fbtn${g.k === qltyGroup ? ' on' : ''}" data-qlty-group="${g.k}">${esc(g.t)}</button>`).join('');
+  const showDuro = !qltyParamOn.size || qltyParamOn.has('durofel');
+  const showBrix = !qltyParamOn.size || qltyParamOn.has('brix');
+  const showColor = !qltyParamOn.size || qltyParamOn.has('color');
+  if (qltyGroup === 'param') {
+    const dim = qltyCompareDim();
+    if (dim) {
+      const dimTitle = QLTY_DIMS.find(d => d.k === dim)?.t || dim;
+      const several = [showColor, showBrix, showDuro].filter(Boolean).length > 1;
+      const groups = qltyCompareGroups(rows, dim).map(g => ({
+        ...g,
+        firm: qltyFirmShares(qltyFirmForGroup(dim, g)),
+        brix: qltyWavg(g.list, r => r.brix == null ? null : Number(r.brix)),
+        color: qltyColorAvg(g.list),
+      }));
+      const score = g => (showDuro ? g.firm.avg : showBrix ? g.brix : g.color) || 0;
+      groups.sort((a, b) => score(b) - score(a));
+      const keys = [];
+      const bars = groups.map(g => {
+        const bits = [];
+        if (showColor) bits.push({ key: `color|${g.key}`, label: several ? `${g.name} · Color` : g.name, value: g.color, max: 5, open: false });
+        if (showBrix) bits.push({ key: `brix|${g.key}`, label: several ? `${g.name} · Brix` : g.name, value: g.brix, max: 30, open: false });
+        if (showDuro) bits.push({ key: `durofel|${g.key}`, label: several ? `${g.name} · Durofel` : g.name, value: g.firm.avg, max: 100, open: true, firm: g.firm });
+        return bits.map(l => {
+          keys.push(l.key);
+          return qltyAvgLine(l.key, l.label, l.value, l.max, l.open) + (l.open && qltyLineOpen === l.key ? qltyFirmDetail(l.firm) : '');
+        }).join('');
+      }).join('');
+      if (qltyLineOpen && !keys.includes(qltyLineOpen)) qltyLineOpen = '';
+      const body = groups.map(g => `<tr><td class="qlty-name">${esc(g.name)}</td>${showColor ? `<td class="num">${esc(fmtNum(g.color))}</td>` : ''}${showBrix ? `<td class="num">${esc(fmtNum(g.brix))}</td>` : ''}${showDuro ? `<td class="num">${esc(fmtNum(g.firm.avg))}</td><td class="num">${g.firm.w}</td>` : ''}</tr>`).join('');
+      const note = `Compare shows each selected ${dimTitle.toLowerCase()}. Average pools them into one line. Color fills a scale of 5, Brix a scale of 30 and Durofel a scale of 100. Press a Durofel line to see its firmness ranges.`;
+      host.innerHTML = `
+        <p class="qlty-note">${esc(note)}</p>
+        <div class="qlty-cards">${cards}</div>
+        <div class="qlty-group"><span>Chart</span>${switches}</div>
+        ${qltyRollupControls()}
+        <h4 class="qlty-h">Parameters by ${esc(dimTitle.toLowerCase())}</h4>
+        <div class="qlty-bars">${bars}</div>
+        <div class="qlty-table-wrap"><table class="qlty-table"><thead><tr><th>${esc(dimTitle)}</th>${showColor ? '<th>Color</th>' : ''}${showBrix ? '<th>Brix</th>' : ''}${showDuro ? '<th>Durofel</th><th>Readings</th>' : ''}</tr></thead><tbody>${body}</tbody></table></div>`;
+      return;
+    }
+    const colorAvg = qltyColorAvg(rows);
+    const lines = [];
+    if (showColor) lines.push({ key: 'color', label: 'Color', value: colorAvg, max: 5, open: false });
+    if (showBrix) lines.push({ key: 'brix', label: 'Brix', value: brix, max: 30, open: false });
+    if (showDuro) lines.push({ key: 'durofel', label: 'Durofel', value: firmAll.avg, max: 100, open: true });
+    if (qltyLineOpen && !lines.some(l => l.open && l.key === qltyLineOpen)) qltyLineOpen = '';
+    const bars = lines.map(l => {
+      const line = qltyAvgLine(l.key, l.label, l.value, l.max, l.open);
+      return line + (l.open && qltyLineOpen === l.key ? qltyFirmDetail(firmAll) : '');
+    }).join('');
+    const body = lines.map(l => `<tr><td class="qlty-name">${esc(l.label)}</td><td class="num">${esc(fmtNum(l.value))}</td><td class="num">${esc(String(l.max))}</td></tr>`).join('');
+    const note = 'Each line is the average. Color fills a scale of 5, Brix a scale of 30 and Durofel a scale of 100. Press the Durofel line to see Extremely Firm, Firm, Sensitive and Soft.';
+    host.innerHTML = `
+      <p class="qlty-note">${esc(note)}</p>
+      <div class="qlty-cards">${cards}</div>
+      <div class="qlty-group"><span>Chart</span>${switches}</div>
+      ${qltyRollupControls()}
+      <h4 class="qlty-h">Parameters</h4>
+      <div class="qlty-bars">${bars}</div>
+      <div class="qlty-table-wrap"><table class="qlty-table"><thead><tr><th>Parameter</th><th>Average</th><th>Scale</th></tr></thead><tbody>${body}</tbody></table></div>`;
+    return;
+  }
+  const barIsDuro = qltyParamOn.has('durofel') && qltyGroup !== 'defect';
+  let ranked;
+  if (qltyGroup === 'defect' && qltyCompareDim()) {
+    const dim = qltyCompareDim();
+    const dimTitle = QLTY_DIMS.find(d => d.k === dim)?.t || dim;
+    const groups = qltyCompareGroups(rows, dim).map(g => ({
+      ...g,
+      total: qltyWavg(g.list, metricOf) || 0,
+    })).sort((a, b) => b.total - a.total || b.list.length - a.list.length);
+    const expandable = useDefects.length > 1;
+    const keys = groups.map(g => `def|${g.key}`);
+    if (qltyLineOpen && !keys.includes(qltyLineOpen)) qltyLineOpen = '';
+    const bars = groups.map(g => {
+      const key = `def|${g.key}`;
+      return qltyAvgLine(key, g.name, g.total, 100, expandable, true) + (expandable && qltyLineOpen === key ? qltyDefectDetail(g.list, useDefects) : '');
+    }).join('');
+    const body = groups.map(g => `<tr><td class="qlty-name">${esc(g.name)}</td><td class="num">${g.list.length}</td>${useDefects.map(([k]) => `<td class="num">${esc(fmtPct(qltyWavg(g.list, r => qltyDefectPct(r, k)) || 0))}</td>`).join('')}<td class="num">${esc(fmtPct(g.total))}</td></tr>`).join('');
+    host.innerHTML = `
+      <p class="qlty-note">Compare shows each selected ${esc(dimTitle.toLowerCase())}. Average pools them into one total. Press a line to see each defect. Averages are weighted by fruits checked.</p>
+      <div class="qlty-cards">${cards}</div>
+      <div class="qlty-group"><span>Chart</span>${switches}</div>
+      ${qltyRollupControls()}
+      <h4 class="qlty-h">${esc(metricName)} by ${esc(dimTitle.toLowerCase())}</h4>
+      <div class="qlty-bars">${bars}</div>
+      <div class="qlty-table-wrap"><table class="qlty-table"><thead><tr><th>${esc(dimTitle)}</th><th>Samples</th>${useDefects.map(([, l]) => `<th>${esc(l)}</th>`).join('')}<th>Total</th></tr></thead><tbody>${body}</tbody></table></div>`;
+    return;
+  }
+  if (qltyGroup === 'defect') {
+    ranked = useDefects.map(([k, label]) => ({
+      list: rows,
+      name: label,
+      total: qltyWavg(rows, r => qltyDefectPct(r, k)) || 0,
+      brix: brix,
+      duro: duro,
+      defects: { [k]: qltyWavg(rows, r => qltyDefectPct(r, k)) || 0 },
+    })).sort((a, b) => b.total - a.total || a.name.localeCompare(b.name));
+  } else {
+    const buckets = new Map();
+    for (const r of rows) {
+      const key = qltyGroup === 'grower'
+        ? (r.growerCode || '')
+        : qltyGroup === 'packing'
+          ? qltyFold(r.packing)
+          : qltyGroup === 'label'
+            ? qltyFold(r.label)
+            : qltyFold(r.variety);
+      if (!buckets.has(key)) buckets.set(key, []);
+      buckets.get(key).push(r);
+    }
+    ranked = [...buckets.values()].map(list => {
+      let name = '—';
+      if (qltyGroup === 'grower') {
+        const code = list[0].growerCode || '';
+        const gname = qltyDisplay(list.map(r => r.growerName).filter(Boolean));
+        name = code && gname !== '—' ? `${code} · ${gname}` : (code || gname);
+      } else if (qltyGroup === 'packing') name = qltyDisplay(list.map(r => r.packing));
+      else if (qltyGroup === 'label') name = qltyDisplay(list.map(r => r.label));
+      else name = qltyDisplay(list.map(r => r.variety));
+      const firm = qltyFirmShares(qltyFirmForQuality(list));
+      return {
+        list,
+        name,
+        total: barIsDuro ? (firm.avg || 0) : (qltyWavg(list, metricOf) || 0),
+        brix: qltyWavg(list, r => r.brix == null ? null : Number(r.brix)),
+        duro: firm.avg,
+        firm,
+        defects: Object.fromEntries(useDefects.map(([k]) => [k, qltyWavg(list, r => qltyDefectPct(r, k)) || 0])),
+      };
+    }).sort((a, b) => b.total - a.total || b.list.length - a.list.length);
+  }
+  const maxT = ranked[0]?.total || 0;
+  const bars = ranked.map(g => {
+    const w = Math.max(0, Math.min(100, g.total));
+    const text = barIsDuro ? fmtNum(g.total) : fmtPct(g.total);
+    return `<div class="qlty-bar-row"><span title="${esc(g.name)}">${esc(g.name)}</span><div class="qlty-bar-track"><div class="qlty-bar-fill" style="width:${w}%"></div></div><b>${esc(text)}</b></div>`;
+  }).join('');
+  const head = qltyGroup === 'defect'
+    ? `<tr><th>Defect</th><th>%</th></tr>`
+    : barIsDuro
+      ? `<tr><th>${esc(groupTitle)}</th><th>Readings</th><th>Brix</th><th>Durofel</th>${QLTY_FIRM.map(([, l]) => `<th>${esc(l)}</th>`).join('')}</tr>`
+      : `<tr><th>${esc(groupTitle)}</th><th>Samples</th><th>Brix</th><th>Durofel</th>${useDefects.map(([, l]) => `<th>${esc(l)}</th>`).join('')}<th>Total</th></tr>`;
+  const body = qltyGroup === 'defect'
+    ? ranked.map(g => `<tr><td class="qlty-name">${esc(g.name)}</td><td class="num">${esc(fmtPct(g.total))}</td></tr>`).join('')
+    : barIsDuro
+      ? ranked.map(g => `<tr><td class="qlty-name">${esc(g.name)}</td><td class="num">${g.firm.w}</td><td class="num">${esc(fmtNum(g.brix))}</td><td class="num">${esc(fmtNum(g.duro))}</td>${QLTY_FIRM.map(([k]) => `<td class="num">${esc(fmtPct(g.firm.pct(k)))}</td>`).join('')}</tr>`).join('')
+      : ranked.map(g => {
+    const heat = maxT > 0 && g.total > 0 ? ` style="background:color-mix(in srgb, var(--coral) ${Math.round(12 + (g.total / maxT) * 48)}%, transparent)"` : '';
+    return `<tr><td class="qlty-name">${esc(g.name)}</td><td class="num">${g.list.length}</td><td class="num">${esc(fmtNum(g.brix))}</td><td class="num">${esc(fmtNum(g.duro))}</td>${useDefects.map(([k]) => `<td class="num">${esc(fmtPct(g.defects[k]))}</td>`).join('')}<td class="num qlty-total"${heat}>${esc(fmtPct(g.total))}</td></tr>`;
+  }).join('');
+  const chartTitle = qltyGroup === 'defect'
+    ? metricName
+    : barIsDuro
+      ? `Durofel ${fmtNum(duro)} by ${groupTitle.toLowerCase()}`
+      : `${metricName} by ${groupTitle.toLowerCase()}`;
+  const note = barIsDuro
+    ? 'Durofel is the average of Random Batch readings from Firmeza Documento Madre for this group. Each bar is that average. The table splits those readings into Extremely Firm >75, Firm >70–75, Sensitive >65–70 and Soft ≤65.'
+    : 'Averages are weighted by fruits checked. Each defect is a percentage. Total defects is the sum of those percentages.';
+  host.innerHTML = `
+    <p class="qlty-note">${esc(note)}</p>
+    <div class="qlty-cards">${cards}</div>
+    <div class="qlty-group"><span>Chart</span>${switches}</div>
+    ${qltyRollupControls()}
+    <h4 class="qlty-h">${esc(chartTitle)}</h4>
+    <div class="qlty-bars">${bars}</div>
+    <div class="qlty-table-wrap"><table class="qlty-table"><thead>${head}</thead><tbody>${body}</tbody></table></div>`;
+}
+async function openQuality() {
+  try {
+    const data = await api('/api/quality');
+    qltyRows = data.rows || [];
+    qltyFirmRows = data.firmness || [];
+  } catch (e) {
+    toast(e.message, true);
+    if (!qltyRows.length) qltyRows = [];
+  }
+  if (!$('#qltyFilters')) $('#qltyBody').innerHTML = '<div id="qltyFilters" class="qlty-filters"></div><div id="qltyResults"></div>';
+  qltyEnsurePop();
+  renderQltyFilters();
+  renderQltyResults();
+}
+
 function openPanel(id) {
+  if (id !== 'qltyPanel' && qltyOpen) qltyClosePop();
   document.body.classList.toggle('mkt-open', id === 'mktPanel' && document.body.classList.contains('phone'));
   closeBoxes();
   document.querySelectorAll('.sidepanel').forEach(p => p.hidden = p.id !== id);
@@ -5497,9 +6997,11 @@ function openPanel(id) {
     bmRefreshSavedList().catch(() => {});
   }
   if (id === 'agrostaPanel') renderAgrosta();
+  if (id === 'qltyPanel') openQuality();
   if (id === 'pfPanel') { renderPallets(); setTimeout(() => $('#pfInput')?.focus(), 50); }
 }
 function closePanels() {
+  if (qltyOpen) qltyClosePop();
   document.querySelectorAll('.sidepanel').forEach(p => p.hidden = true);
   document.querySelectorAll('.sidetab').forEach(t => t.classList.remove('on'));
   document.body.classList.remove('mkt-open');
@@ -5632,7 +7134,7 @@ function histClientDisplay(client) {
     YH: 'Yuehao', YUEHAO: 'Yuehao', CQ: 'Yuehao',
     PS: 'Pengsheng', PENGSHENG: 'Pengsheng',
     BLZ: 'Balongzuo', BALONGZUO: 'Balongzuo', BALONGZHOU: 'Balongzuo',
-    ZHX: 'Zhongxing', ZX: 'Zhongxing', ZHONGXING: 'Zhongxing',
+    ZHX: 'Zhongxin', ZX: 'Zhongxin', ZHONGXIN: 'Zhongxin', ZHONGXING: 'Zhongxin',
     ZF: 'Zhixing', ZHXING: 'Zhixing',
     JL: 'Junli', JUNLI: 'Junli',
     HJ: 'Hengjing', HENGJING: 'Hengjing',
@@ -5872,7 +7374,7 @@ function renderCherryProgramLive() {
       <thead><tr><th>Client</th>${cols.map(k => `<th>${weeks.get(k).label}<small>${weeks.get(k).y}</small></th>`).join('')}${rows.some(r => noEta(r.list)) ? '<th>No ETA</th>' : ''}<th>Total Cargo</th><th>Total FCL</th><th>Program FCL</th></tr></thead>
       <tbody>${rows.map(r => {
         const seaN = sea(r.list).length, n = progNum(r), t = r.p.target, pct = t ? Math.min(100, n / t * 100) : 0;
-        return `<tr class="${t || r.p.extra ? '' : 'pg-un'}"><th>${esc(r.p.name)}</th>${cols.map(k => cell(r.list, k, r.p.name)).join('')}${rows.some(x => noEta(x.list)) ? `<td class="${noEta(r.list) ? 'pg-n' : 'pg-0'}">${noEta(r.list) || '·'}</td>` : ''}<td class="pg-t">${air(r.list).length}</td><td class="pg-t">${seaN}</td>
+        return `<tr class="${t || r.p.extra ? '' : 'pg-un'}"><th><button type="button" class="pg-cli-name" data-pgclient="${esc(r.p.name)}" data-pgclientscope="cherry" title="Cherry manifesto · Containers / Aéreos">${esc(r.p.name)}</button></th>${cols.map(k => cell(r.list, k, r.p.name)).join('')}${rows.some(x => noEta(x.list)) ? `<td class="${noEta(r.list) ? 'pg-n' : 'pg-0'}">${noEta(r.list) || '·'}</td>` : ''}<td class="pg-t">${air(r.list).length}</td><td class="pg-t">${seaN}</td>
           <td class="pg-prog">${t ? `<span class="pg-frac ${n > t ? 'over' : n === t ? 'done' : ''}">${n}/${t}</span><span class="pg-bar"><i style="width:${pct}%"></i></span>` : ''}</td></tr>`;
       }).join('')}
       </tbody><tfoot><tr class="pg-gap"><td colspan="${cols.length + (rows.some(r => noEta(r.list)) ? 5 : 4)}"></td></tr><tr class="pg-total"><th>Total</th>${cols.map(k => cell(fc, k, '')).join('')}${rows.some(r => noEta(r.list)) ? `<td>${noEta(fc)}</td>` : ''}<td class="pg-t">${air(fc).length}</td><td class="pg-t">${sea(fc).length}</td><td class="pg-prog"><span class="pg-frac">${assigned}/${totalTarget}</span><span class="pg-bar"><i style="width:${Math.min(100, assigned / totalTarget * 100)}%"></i></span></td></tr></tfoot>
@@ -6038,9 +7540,13 @@ function renderPlannedProgram(kind, title) {
         const pct = pal
           ? Math.min(100, nAir / 25 * 100)
           : (clientSlots.length ? Math.min(100, filled / clientSlots.length * 100) : 0);
+        const tipScope = kind === 'flat' ? 'flat' : kind === 'wf' ? 'whiteFlesh' : 'cherry';
+        const tipTitle = tipScope === 'flat' ? 'Flat Nectarines manifesto · Containers / Aéreos'
+          : tipScope === 'whiteFlesh' ? 'White Flesh manifesto · Containers / Aéreos'
+          : 'Cherry manifesto · Containers / Aéreos';
         if (flatMode) {
           return `<tr>
-            <th>${esc(name)}</th>
+            <th><button type="button" class="pg-cli-name" data-pgclient="${esc(name)}" data-pgclientscope="${esc(tipScope)}" title="${esc(tipTitle)}">${esc(name)}</button></th>
             ${weekKeys.map(k => cell(name, k)).join('')}
             <td class="pg-t">${nFcl ? `${nFcl}<span class="pg-am">M</span>` : '·'}</td>
             <td class="pg-t">${nAir ? `${nAir}<span class="pg-am">P</span>` : (pal ? '0' : '·')}</td>
@@ -6048,7 +7554,7 @@ function renderPlannedProgram(kind, title) {
           </tr>`;
         }
         return `<tr>
-          <th>${esc(name)}</th>
+          <th><button type="button" class="pg-cli-name" data-pgclient="${esc(name)}" data-pgclientscope="${esc(tipScope)}" title="${esc(tipTitle)}">${esc(name)}</button></th>
           ${weekKeys.map(k => cell(name, k)).join('')}
           <td class="pg-t">${nFcl || 0}</td>
           <td class="pg-prog"><span class="pg-frac ${progOver ? 'over' : progDone ? 'done' : ''}">${filled}/${clientSlots.length || 0}</span><span class="pg-bar"><i style="width:${pct}%"></i></span></td>
@@ -6218,7 +7724,8 @@ function renderVolumes() {
 
 // ---------- Load Allocation ----------
 // V140 · Load Allocation: pick 1–3 vessels (no This load / Past ships). dig = { dim, value }
-state.adj = { ships: [], key: null, dig: null, q: '' }; // q = side list word search after vessels picked
+// V236 · view: classic (list) | manifest (Manifesto Pobre/Normal/Premium + Nectarines cards)
+state.adj = { ships: [], key: null, dig: null, q: '', view: 'classic' };
 const ADJ_DIG_DIMS = [
   ['species', 'Species'], ['variety', 'Variety'], ['label', 'Label'], ['size', 'Size'],
   ['grower', 'Grower'], ['packType', 'Packing Type'], ['packaging', 'Cod. Envop'],
@@ -6340,6 +7847,337 @@ function adjContainerHay(c) {
   }
   return U(bits.filter(Boolean).join(' '));
 }
+
+/** Share of boxes in a breakdown matching pred (0–1). */
+function adjBdShare(bd, pred) {
+  const entries = Object.entries(bd || {});
+  const total = entries.reduce((a, [, n]) => a + (Number(n) || 0), 0);
+  if (!total) return 0;
+  return entries.filter(([k]) => pred(U(k))).reduce((a, [, n]) => a + (Number(n) || 0), 0) / total;
+}
+/**
+ * Size family: any D/DD/… suffix is the same calibre.
+ * XL / XLD / XLDD → XL · L / LD / LDD → L · 2J / 2JD / 2JDD → 2J · J / JD / JDD → J
+ */
+function adjSizeFamily(sz) {
+  const s = U(sz).replace(/\s+/g, '');
+  const m = s.match(/^(X?L|\d*J)D*$/i);
+  return m ? m[1].toUpperCase() : s;
+}
+/** Names that accumulate ≥50% of boxes (max 3), largest first. */
+function adjTop50(bd) {
+  const entries = Object.entries(bd || {}).map(([k, n]) => [k, Number(n) || 0]).filter(([, n]) => n > 0)
+    .sort((a, b) => b[1] - a[1]);
+  const total = entries.reduce((a, [, n]) => a + n, 0) || 1;
+  const out = [];
+  let acc = 0;
+  for (const [name, n] of entries) {
+    out.push(name);
+    acc += n;
+    if (acc / total >= 0.5 || out.length >= 3) break;
+  }
+  return out;
+}
+function adjIsNectarine(c) {
+  if (/NECTAR/i.test(c.species || '')) return true;
+  return adjBdShare(c.breakdown?.species, k => /NECTAR/.test(k)) > 0.5;
+}
+/** Flat Nectarines: variety name starts with Cake (any Cake… share or top variety). */
+function adjIsCakeVariety(name) {
+  return /^CAKE\b/.test(U(name)) || U(name).startsWith('CAKE');
+}
+function adjIsFlatNectarine(c) {
+  if (!adjIsNectarine(c)) return false;
+  const cakeShare = adjBdShare(c.breakdown?.variety, k => adjIsCakeVariety(k));
+  if (cakeShare > 0.5) return true;
+  if (adjIsCakeVariety(c.mainVariety || '')) return true;
+  const top = Object.entries(c.breakdown?.variety || {}).sort((a, b) => b[1] - a[1])[0];
+  return !!(top && adjIsCakeVariety(top[0]));
+}
+/** Unassigned columns L→R: Cherry Pobre · Normal · Premium · Flat · White Flesh */
+const ADJ_MANIFEST = [
+  { id: 'pobre', title: 'Cherry - Manifesto Pobre', cls: 'pobre' },
+  { id: 'normal', title: 'Cherry - Manifesto Normal', cls: 'normal' },
+  { id: 'premium', title: 'Cherry - Manifesto Premium', cls: 'premium' },
+  { id: 'flat', title: 'Flat Nectarines', cls: 'flat' },
+  { id: 'whiteFlesh', title: 'White Flesh Nectarines', cls: 'whiteFlesh' },
+];
+/** Sort under each client: Premium → Normal → Pobre → Flat → White Flesh */
+const ADJ_MANIFEST_ORDER = { premium: 0, normal: 1, pobre: 2, flat: 3, whiteFlesh: 4 };
+/**
+ * V240 · Manifest quality ladder (one Cod Nave = one container of fruit).
+ *
+ * Labels: Qilin = best (can be Premium) · Qidu = mid (max Normal) · Generica = poor.
+ * Calibres: any D/DD suffix counts as the same family (XL=XLD=XLDD, L=LD=LDD, 2J=2JD…).
+ *   2J+ = good · J = mid/Normal · L/XL families = poor.
+ * Huelpack/Frusal >50%:
+ *   + Qilin >50% → Normal · + Qidu >50% → Pobre · + L/XL >50% → Pobre · else Pobre.
+ * Varieties: Santina/Lapins = good · Regina/Sweet Aryana/Sweet Lorenz = weaker (Normal).
+ */
+function adjManifestShares(c) {
+  const size = c.breakdown?.size || {};
+  const plant = c.breakdown?.plant || {};
+  const label = c.breakdown?.label || {};
+  const variety = c.breakdown?.variety || {};
+  return {
+    badCal: adjBdShare(size, k => { const f = adjSizeFamily(k); return f === 'L' || f === 'XL'; }),
+    calJ: adjBdShare(size, k => adjSizeFamily(k) === 'J'),
+    goodCal: adjBdShare(size, k => ['2J', '3J', '4J', '5J'].includes(adjSizeFamily(k))),
+    hf: adjBdShare(plant, k => /HUELPACK|FRUSAL/.test(k)),
+    gen: adjBdShare(label, k => /GENERICA|GEN[EÉ]RICA|^GEN\b/.test(k)),
+    qidu: adjBdShare(label, k => /QIDU/.test(k)),
+    qilin: adjBdShare(label, k => /QILIN/.test(k)),
+    goodVar: adjBdShare(variety, k => /SANTINA|LAPINS/.test(k)),
+    midVar: adjBdShare(variety, k => /REGINA|SWEET\s*ARYANA|SWEET\s*LORENZ/.test(k)),
+    sweetAryana: adjBdShare(variety, k => /SWEET\s*ARYANA/.test(k)),
+  };
+}
+function adjManifestKind(c) {
+  if (adjIsNectarine(c)) return adjIsFlatNectarine(c) ? 'flat' : 'whiteFlesh';
+  const s = adjManifestShares(c);
+
+  // --- Hard poor ---
+  if (s.gen > 0.5) return 'pobre';
+
+  // Huelpack / Frusal >50%
+  if (s.hf > 0.5) {
+    if (s.badCal > 0.5) return 'pobre'; // HF + L/XL (all D variants)
+    if (s.qidu > 0.5) return 'pobre';   // HF + Qidu
+    if (s.qilin > 0.5) return 'normal'; // HF + Qilin
+    return 'pobre';
+  }
+
+  // Qilin ~50% + Qidu ~50% → Normal, unless Sweet Aryana >50% → Pobre
+  if (s.qilin >= 0.4 && s.qidu >= 0.4) {
+    if (s.sweetAryana > 0.5) return 'pobre';
+    return 'normal';
+  }
+
+  // L/XL family sum >50% (incl LD/XLD/XLDD…) → Pobre, but Qilin >50% → Normal
+  if (s.badCal > 0.5) {
+    if (s.qilin > 0.5) return 'normal';
+    return 'pobre';
+  }
+
+  // Qidu >50% → cannot be Premium → Normal
+  if (s.qidu > 0.5) return 'normal';
+
+  // Mid varieties >50% → max Normal
+  if (s.midVar > 0.5) return 'normal';
+
+  // J dominant → Normal
+  if (s.calJ > 0.5 && s.goodCal <= 0.5) return 'normal';
+
+  // Premium path: Qilin and/or 2J+ , no Qidu/Generica/HF/L–XL/mid-var blockers
+  if (s.qidu <= 0.5 && s.gen <= 0.5 && s.hf <= 0.5 && s.badCal <= 0.5 && s.midVar <= 0.5) {
+    if (s.qilin > 0.5 || s.goodCal > 0.5) return 'premium';
+    if (s.goodVar > 0.5 && (s.qilin > 0 || s.goodCal > 0)) return 'premium';
+  }
+
+  if (s.qilin > 0.5 && s.qidu <= 0.5 && s.gen <= 0.5 && s.hf <= 0.5 && s.badCal <= 0.5) {
+    return 'premium';
+  }
+
+  return 'normal';
+}
+/**
+ * Counts manifesto kinds for a LOF/FC client across ALL vessels.
+ * opts.transport: 'sea' | 'air' · opts.scope: 'cherry' | 'flat' | 'whiteFlesh' | 'all'
+ * Cherry window never mixes nectarines; Flat / White Flesh only their own kind.
+ */
+function adjClientManifestCounts(clientName, opts = {}) {
+  const want = U(String(clientName || '').replace(/^(?:FRUIT\s*COLOU?R|LOF\b)\s*-?\s*/i, ''));
+  const transport = opts.transport === 'air' ? 'air' : 'sea';
+  const scope = opts.scope || 'all';
+  const counts = { pobre: 0, normal: 0, premium: 0, flat: 0, whiteFlesh: 0, total: 0 };
+  if (!want) return counts;
+  for (const c of state.containers || []) {
+    if (!isOurOffice(c.client)) continue;
+    if (U(fcSub(c.client)) !== want) continue;
+    if (transport === 'sea' && isAir(c)) continue;
+    if (transport === 'air' && !isAir(c)) continue;
+    const k = adjManifestKind(c);
+    if (scope === 'cherry' && (k === 'flat' || k === 'whiteFlesh')) continue;
+    if (scope === 'flat' && k !== 'flat') continue;
+    if (scope === 'whiteFlesh' && k !== 'whiteFlesh') continue;
+    if (counts[k] != null) counts[k]++;
+    counts.total++;
+  }
+  return counts;
+}
+function adjClientManifestTipHTML(clientName, opts = {}) {
+  const transport = opts.transport === 'air' ? 'air' : 'sea';
+  const scope = opts.scope || 'all';
+  const n = adjClientManifestCounts(clientName, { transport, scope });
+  const label = id => ADJ_MANIFEST.find(m => m.id === id)?.title || id;
+  const unit = transport === 'air' ? (n.total === 1 ? 'air cargo' : 'air cargoes') : (n.total === 1 ? 'container' : 'containers');
+  const rows = [];
+  if (scope === 'cherry' || scope === 'all') {
+    rows.push(`<div class="adj-cli-tip-row pobre"><span>${esc(label('pobre'))}</span><b>${n.pobre}</b></div>`);
+    rows.push(`<div class="adj-cli-tip-row normal"><span>${esc(label('normal'))}</span><b>${n.normal}</b></div>`);
+    rows.push(`<div class="adj-cli-tip-row premium"><span>${esc(label('premium'))}</span><b>${n.premium}</b></div>`);
+  }
+  if (scope === 'flat' || (scope === 'all' && n.flat)) {
+    rows.push(`<div class="adj-cli-tip-row flat"><span>${esc(label('flat'))}</span><b>${n.flat}</b></div>`);
+  }
+  if (scope === 'whiteFlesh' || (scope === 'all' && n.whiteFlesh)) {
+    rows.push(`<div class="adj-cli-tip-row whiteFlesh"><span>${esc(label('whiteFlesh'))}</span><b>${n.whiteFlesh}</b></div>`);
+  }
+  return `<div class="adj-cli-tip" data-cli-tip-client="${esc(clientName)}" data-cli-tip-scope="${esc(scope)}">
+    <b>${esc(clientName)}</b>
+    <div class="adj-cli-tip-tabs" role="tablist" aria-label="Sea or air">
+      <button type="button" class="adj-cli-tip-tab ${transport === 'sea' ? 'on' : ''}" data-cli-tip-tr="sea" role="tab" aria-selected="${transport === 'sea'}">Containers</button>
+      <button type="button" class="adj-cli-tip-tab ${transport === 'air' ? 'on' : ''}" data-cli-tip-tr="air" role="tab" aria-selected="${transport === 'air'}">Aéreos</button>
+    </div>
+    <span class="adj-cli-tip-sum">all vessels · <b>${n.total}</b> ${esc(unit)}</span>
+    ${rows.join('')}
+  </div>`;
+}
+function showClientManifestTip(anchor, clientName, opts = {}) {
+  let tip = $('#pgTip');
+  if (!tip) { tip = document.createElement('div'); tip.id = 'pgTip'; tip.className = 'pg-tip pinned'; document.body.appendChild(tip); }
+  tip.classList.add('pinned');
+  tip.innerHTML = `<button type="button" class="pg-tip-x" aria-label="Close">×</button>${adjClientManifestTipHTML(clientName, opts)}`;
+  tip.hidden = false;
+  if (opts.keepPos) return;
+  if (!anchor) return;
+  const r = anchor.getBoundingClientRect();
+  tip.style.left = Math.min(r.left, innerWidth - Math.max(tip.offsetWidth, 240) - 10) + 'px';
+  tip.style.top = (r.bottom + 6) + 'px';
+}
+function adjManifestSummary(c) {
+  const sizes = adjTop50(c.breakdown?.size);
+  const vars = adjTop50(c.breakdown?.variety);
+  const labels = adjTop50(c.breakdown?.label);
+  const plants = adjTop50(c.breakdown?.plant);
+  return {
+    sizes,
+    varieties: vars,
+    labels: labels.length ? labels : (c.mainLabel ? [String(c.mainLabel)] : []),
+    packingHouse: plants,
+    kind: adjManifestKind(c),
+  };
+}
+function adjClientOptions(assigned) {
+  const names = [...new Set([
+    ...PROGRAM.map(p => p.name),
+    ...state.containers.filter(x => isOurOffice(x.client) && fcSub(x.client) && !programClientOf(x)).map(x => fcSub(x.client)).sort(),
+  ])];
+  return `<option value="">→ Assign client</option>
+    ${names.map(n => `<option ${n === assigned ? 'selected' : ''}>${esc(n)}</option>`).join('')}
+    <option value="__new">New client… (type the name)</option>`;
+}
+/** Detail panel (specs + assign) shared by classic + manifesto views. */
+function adjDetailHTML(c) {
+  if (!c) return '';
+  const assigned = fcSub(c.client);
+  const dig = state.adj.dig ? adjDigDetail(c, state.adj.dig.dim, state.adj.dig.value) : '';
+  const card = (title, obj, total, dim) => {
+    const e = Object.entries(obj || {}).sort((a, b) => b[1] - a[1]);
+    const on = state.adj.dig && state.adj.dig.dim === dim ? state.adj.dig.value : null;
+    const row = (k, n, i) => `<button type="button" class="adj-bar adj-digbtn ${on === k ? 'on' : ''}" data-adjdim="${esc(dim)}" data-adjval="${esc(k)}" title="Click to see what this ${esc(title.toLowerCase())} contains">
+      <div class="adj-meta"><span>${e.length === 1 ? '✓ ' : ''}${esc(k)}</span><span><small>${fmtBoxes(n)}</small> ${Math.round(n / (total || 1) * 1000) / 10}%</span></div>
+      <div class="adj-track"><i class="ac${i % 8}" style="width:${n / (total || 1) * 100}%"></i></div></button>`;
+    const body = !e.length ? '<div class="dnote">—</div>' : e.map(([k, n], i) => row(k, n, i)).join('');
+    return `<div class="adj-card"><div class="adj-ch"><span>${title}</span><small>${fmtBoxes(total || 0)} boxes</small></div><div class="adj-cb">${body}</div></div>`;
+  };
+  return `
+    <div class="adj-head">
+      <div><div class="adj-title">Cod Nave ${esc(c.vesselCode)} <span class="pill">${isAir(c) ? 'Air' : 'Sea'}</span>
+        <span class="adj-mchip ${esc(adjManifestKind(c))}">${esc(ADJ_MANIFEST.find(m => m.id === adjManifestKind(c))?.title || '')}</span></div>
+        <div class="dnote">${esc(c.vesselName || '')} · ${esc(c.containerNo)} · ${fmtBoxes(c.totalBoxes || 0)} boxes · ${esc(c.port || '')} · ETD ${fmt(c.etd) || '—'} · ETA ${fmt(etaEffectiveOf(c)) || '—'}</div></div>
+      <form class="adj-assign" id="adjForm">
+        <select id="adjClient" aria-label="Client for this container">${adjClientOptions(assigned)}</select>
+        <input id="adjNew" placeholder="New client name" autocomplete="off" hidden aria-label="New client name">
+        <button class="btn hot" type="submit">Save</button>${assigned ? '<button class="btn ghost" type="button" id="adjClear">Remove</button>' : ''}
+        <div class="dnote">Client in Tracking: <b>${esc(c.client)}</b>${fcSub(c.client) ? ' · LOF = Fruit Color' : ''}</div>
+      </form>
+    </div>
+    ${similarNote(c)}${lastSeasonNote(c)}
+    ${dig}
+    <p class="dnote">Click any value (label, variety, size…) to see what else that fruit carries.</p>
+    <div class="adj-grid">
+      ${card('Species', c.breakdown?.species, c.totalBoxes, 'species')}${card('Variety', c.breakdown?.variety, c.totalBoxes, 'variety')}
+      ${card('Label', c.breakdown?.label, c.totalBoxes, 'label')}${card('Cod. Envop', c.breakdown?.packaging, c.totalBoxes, 'packaging')}
+      ${card('Size', c.breakdown?.size, c.totalBoxes, 'size')}${card('Packing Name', c.breakdown?.plant, c.totalBoxes, 'plant')}
+      <div class="adj-full">${card('Grower', c.breakdown?.grower, c.totalBoxes, 'grower')}</div>
+    </div>
+    <div class="adj-card adj-clearance-box">
+      <div class="adj-ch"><span>Clearance time</span></div>
+      <div class="adj-cb adj-clearance-row">
+        <input id="adjClearance" type="datetime-local" value="${esc(clearanceInputValue(c.clearanceTime))}" aria-label="Clearance time">
+        <button type="button" class="btn hot" id="adjClearanceSave">Save</button>
+      </div>
+    </div>`;
+}
+function adjManifestCardHTML(c) {
+  const sum = adjManifestSummary(c);
+  const assigned = fcSub(c.client);
+  const on = c.key === state.adj.key && state.adj.manOpen ? ' on' : '';
+  return `<button type="button" class="adj-mcard ${esc(sum.kind)}${on}" data-adjmkey="${esc(c.key)}" title="Open details">
+    <div class="adj-mcard-top"><b>${esc(c.vesselCode)}</b><small>${fmtBoxes(c.totalBoxes || 0)}</small></div>
+    <div class="adj-mcard-line"><i>Cal</i> ${esc(sum.sizes.join('/') || '—')}</div>
+    <div class="adj-mcard-line"><i>Var</i> ${esc(sum.varieties.join('/') || '—')}</div>
+    <div class="adj-mcard-line"><i>Lbl</i> ${esc(sum.labels.join('/') || '—')}</div>
+    <div class="adj-mcard-line"><i>PH</i> ${esc(sum.packingHouse.join('/') || '—')}</div>
+    ${assigned ? `<div class="adj-mcard-cli">→ ${esc(assigned)}</div>${c.clearanceTime ? `<div class="adj-mcard-clear">${esc(fmtClearance(c.clearanceTime))}</div>` : ''}` : ''}
+  </button>`;
+}
+function closeAdjManDetail() {
+  state.adj.manOpen = false;
+  document.querySelectorAll('.adj-man-dlg').forEach(el => el.remove());
+}
+/** Visible Manifest cards in on-screen order (Unassigned cols → Assigned by client). */
+function adjManifestCardKeys() {
+  return [...document.querySelectorAll('#adjBody .adj-mcard[data-adjmkey]')].map(el => el.dataset.adjmkey).filter(Boolean);
+}
+/** ← / → while Manifest detail is open: previous / next Cod Nave. */
+function adjManifestNav(delta) {
+  if (!state.adj.manOpen || state.adj.view !== 'manifest') return false;
+  const keys = adjManifestCardKeys();
+  if (keys.length < 2) return false;
+  let i = keys.indexOf(state.adj.key);
+  if (i < 0) i = 0;
+  else i = (i + delta + keys.length) % keys.length;
+  const next = keys[i];
+  state.adj.dig = null;
+  openAdjManDetail(next);
+  document.querySelectorAll('.adj-mcard.on').forEach(el => el.classList.remove('on'));
+  const card = document.querySelector(`.adj-mcard[data-adjmkey="${CSS.escape(next)}"]`);
+  card?.classList.add('on');
+  card?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  return true;
+}
+function openAdjManDetail(key) {
+  const c = state.containers.find(x => x.key === key);
+  if (!c) return;
+  state.adj.key = key;
+  state.adj.manOpen = true;
+  let box = document.querySelector('.adj-man-dlg');
+  if (!box) {
+    box = document.createElement('div');
+    box.className = 'dlg-wrap adj-man-dlg';
+    box.addEventListener('click', e => {
+      if (e.target === box || e.target.closest('[data-adjmanclose]')) {
+        closeAdjManDetail();
+        if (state.adj.view === 'manifest') renderAdj();
+      }
+    });
+    document.body.appendChild(box);
+  }
+  box.hidden = false;
+  const keys = adjManifestCardKeys();
+  const idx = Math.max(0, keys.indexOf(key));
+  const navHint = keys.length > 1
+    ? `<div class="adj-man-navhint"><kbd>←</kbd> <kbd>→</kbd> next container · ${idx + 1}/${keys.length}</div>`
+    : '';
+  box.innerHTML = `<div class="dlg adj-man-dlg-card" role="dialog" aria-label="Cod Nave details" tabindex="-1">
+    <button type="button" class="x adj-man-x" data-adjmanclose aria-label="Close">×</button>
+    ${navHint}
+    <div class="adj-man-dlg-body">${adjDetailHTML(c)}</div>
+  </div>`;
+  box.querySelector('.adj-man-dlg-card')?.focus({ preventScroll: true });
+}
 function openAdjVesselPicker() {
   document.querySelectorAll('.adj-vpick').forEach(el => el.remove());
   const catalog = adjVesselCatalog();
@@ -6410,18 +8248,102 @@ function openAdjVesselPicker() {
   });
   setTimeout(() => box.querySelector('#adjVPickSearch')?.focus(), 0);
 }
+function adjSelectedContainers() {
+  const allFc = state.containers.filter(c => isOurOffice(c.client));
+  const selected = new Set(state.adj.ships || []);
+  return allFc
+    .filter(c => selected.has(c.vesselName || '—'))
+    .sort((a, b) => {
+      const ia = state.adj.ships.indexOf(a.vesselName || '—');
+      const ib = state.adj.ships.indexOf(b.vesselName || '—');
+      if (ia !== ib) return ia - ib;
+      return String(a.vesselCode).localeCompare(String(b.vesselCode), undefined, { numeric: true });
+    });
+}
+function adjToolbarHTML() {
+  const view = state.adj.view === 'manifest' ? 'manifest' : 'classic';
+  const viewToggle = state.adj.ships.length ? `<div class="adj-view-toggle" role="group" aria-label="Visualization">
+      <button type="button" class="btn ghost${view === 'classic' ? ' on' : ''}" data-adjview="classic">List</button>
+      <button type="button" class="btn ghost${view === 'manifest' ? ' on' : ''}" data-adjview="manifest">Manifest</button>
+    </div>` : '';
+  return `<div class="adj-toolbar">
+    <button type="button" class="btn hot" data-adjvessels="1">Vessels</button>
+    ${viewToggle}
+    <span class="dnote">${state.adj.ships.length
+      ? `${state.adj.ships.length} vessel${state.adj.ships.length === 1 ? '' : 's'}: ${state.adj.ships.map(esc).join(' · ')}`
+      : 'Pick 1–3 vessels to see Cod Nave on the left.'}</span>
+  </div>`;
+}
+function renderAdjManifest(list) {
+  const byKind = { pobre: [], normal: [], premium: [], flat: [], whiteFlesh: [] };
+  for (const c of list) byKind[adjManifestKind(c)].push(c);
+  const unassigned = c => !fcSub(c.client);
+  const assigned = list.filter(c => fcSub(c.client));
+  const byClient = new Map();
+  for (const c of assigned) {
+    const name = fcSub(c.client);
+    if (!byClient.has(name)) byClient.set(name, []);
+    byClient.get(name).push(c);
+  }
+  const sortManifest = arr => arr.slice().sort((a, b) => {
+    const ka = ADJ_MANIFEST_ORDER[adjManifestKind(a)] ?? 9;
+    const kb = ADJ_MANIFEST_ORDER[adjManifestKind(b)] ?? 9;
+    if (ka !== kb) return ka - kb;
+    return String(a.vesselCode).localeCompare(String(b.vesselCode), undefined, { numeric: true });
+  });
+  const sections = ADJ_MANIFEST.map(m => {
+    const onVessel = byKind[m.id] || [];
+    // V245 · show column if this vessel has the category (even if all assigned); hide only if absent on ship
+    if (!onVessel.length) return '';
+    const xs = onVessel.filter(unassigned);
+    return `<section class="adj-msec ${esc(m.cls)}">
+      <div class="adj-msec-h"><b>${esc(m.title)}</b><small>${xs.length} unassigned · ${onVessel.length} on vessel</small></div>
+      <div class="adj-mgrid">${xs.length ? xs.map(adjManifestCardHTML).join('') : '<div class="adj-mempty">All assigned</div>'}</div>
+    </section>`;
+  }).join('');
+  const clientBlocks = [...byClient.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([name, xs]) => {
+    const sorted = sortManifest(xs);
+    const counts = { premium: 0, normal: 0, pobre: 0, flat: 0, whiteFlesh: 0 };
+    for (const c of sorted) counts[adjManifestKind(c)]++;
+    return `<section class="adj-mclient">
+      <div class="adj-mclient-h">
+        <button type="button" class="adj-cli-name" data-adjclient="${esc(name)}" data-adjclientscope="all" title="Manifest totals · Containers / Aéreos">${esc(name)}</button>
+        <small>${sorted.length} here ·
+          <span class="adj-mdot premium"></span>${counts.premium}
+          <span class="adj-mdot normal"></span>${counts.normal}
+          <span class="adj-mdot pobre"></span>${counts.pobre}
+          <span class="adj-mdot flat"></span>${counts.flat}
+          <span class="adj-mdot whiteFlesh"></span>${counts.whiteFlesh}
+        </small>
+      </div>
+      <div class="adj-mgrid adj-mgrid-assigned">${sorted.map(adjManifestCardHTML).join('')}</div>
+    </section>`;
+  }).join('');
+  $('#adjBody').innerHTML = `${adjToolbarHTML()}
+    <div class="adj-manifest">
+      <div class="adj-munassigned">
+        <div class="adj-msec-h adj-msec-top"><b>Unassigned</b><small>Click a Cod Nave for details + assign client</small></div>
+        <div class="adj-mcols">${sections}</div>
+      </div>
+      <section class="adj-mclient-wrap">
+        <div class="adj-msec-h"><b>Assigned by client</b><small>${assigned.length} · Premium → Normal → Pobre → Flat → White Flesh</small></div>
+        ${clientBlocks || '<div class="dnote">Assign a client to move Cod Nave cards here.</div>'}
+      </section>
+    </div>`;
+  if (state.adj.manOpen && state.adj.key && list.some(x => x.key === state.adj.key)) {
+    openAdjManDetail(state.adj.key);
+  } else if (state.adj.manOpen) {
+    closeAdjManDetail();
+  }
+}
 function renderAdj() {
   // Office loads: Fruit Color and LOF / LOF - SUBCLIENT (same company)
   const allFc = state.containers.filter(c => isOurOffice(c.client));
   const catalog = adjVesselCatalog();
   const known = new Set(catalog.map(v => v.name));
   state.adj.ships = (state.adj.ships || []).filter(n => known.has(n));
-  const toolbar = `<div class="adj-toolbar">
-    <button type="button" class="btn hot" data-adjvessels="1">Vessels</button>
-    <span class="dnote">${state.adj.ships.length
-      ? `${state.adj.ships.length} vessel${state.adj.ships.length === 1 ? '' : 's'}: ${state.adj.ships.map(esc).join(' · ')}`
-      : 'Pick 1–3 vessels to see Cod Nave on the left.'}</span>
-  </div>`;
+  if (!state.adj.view) state.adj.view = 'classic';
+  const toolbar = adjToolbarHTML();
   if (!allFc.length) {
     $('#adjBody').innerHTML = toolbar + `<div class="empty">No Fruit Color / LOF containers yet. Upload a Despachos file.</div>`;
     return;
@@ -6430,21 +8352,20 @@ function renderAdj() {
     $('#adjBody').innerHTML = toolbar + `<div class="empty">Press <b>Vessels</b> and choose up to 3 ships (ETA oldest first).</div>`;
     return;
   }
-  const selected = new Set(state.adj.ships);
-  const list = allFc
-    .filter(c => selected.has(c.vesselName || '—'))
-    .sort((a, b) => {
-      const ia = state.adj.ships.indexOf(a.vesselName || '—');
-      const ib = state.adj.ships.indexOf(b.vesselName || '—');
-      if (ia !== ib) return ia - ib;
-      return String(a.vesselCode).localeCompare(String(b.vesselCode), undefined, { numeric: true });
-    });
+  const list = adjSelectedContainers();
+  if (!list.some(c => c.key === state.adj.key)) { state.adj.key = null; state.adj.dig = null; }
+
+  if (state.adj.view === 'manifest') {
+    renderAdjManifest(list);
+    return;
+  }
+  closeAdjManDetail();
+
   const qSide = String(state.adj.q || '').trim();
   const qU = U(qSide);
   const matchKeys = new Set(qU ? list.filter(x => adjContainerHay(x).includes(qU)).map(x => x.key) : list.map(x => x.key));
   const shown = qU ? list.filter(x => matchKeys.has(x.key)) : list;
   if (!list.some(c => c.key === state.adj.key)) { state.adj.key = list[0]?.key; state.adj.dig = null; }
-  // If searching and current container is hidden, jump to first match (keep content useful)
   if (qU && state.adj.key && !matchKeys.has(state.adj.key) && shown[0]) {
     state.adj.key = shown[0].key;
     state.adj.dig = null;
@@ -6452,17 +8373,6 @@ function renderAdj() {
   const c = list.find(x => x.key === state.adj.key);
   const boxes = list.reduce((a, x) => a + (x.totalBoxes || 0), 0);
   const top = x => { const v = Object.entries(x.breakdown?.variety || {}).sort((a, b) => b[1] - a[1]); return v.length ? (v.length === 1 ? v[0][0] : `${v[0][0]} ${Math.round(v[0][1] / (x.totalBoxes || 1) * 100)}%`) : ''; };
-  const card = (title, obj, total, dim) => {
-    const e = Object.entries(obj || {}).sort((a, b) => b[1] - a[1]);
-    const on = state.adj.dig && state.adj.dig.dim === dim ? state.adj.dig.value : null;
-    const row = (k, n, i) => `<button type="button" class="adj-bar adj-digbtn ${on === k ? 'on' : ''}" data-adjdim="${esc(dim)}" data-adjval="${esc(k)}" title="Click to see what this ${esc(title.toLowerCase())} contains">
-      <div class="adj-meta"><span>${e.length === 1 ? '✓ ' : ''}${esc(k)}</span><span><small>${fmtBoxes(n)}</small> ${Math.round(n / (total || 1) * 1000) / 10}%</span></div>
-      <div class="adj-track"><i class="ac${i % 8}" style="width:${n / (total || 1) * 100}%"></i></div></button>`;
-    const body = !e.length ? '<div class="dnote">—</div>' : e.map(([k, n], i) => row(k, n, i)).join('');
-    return `<div class="adj-card"><div class="adj-ch"><span>${title}</span><small>${fmtBoxes(total || 0)} boxes</small></div><div class="adj-cb">${body}</div></div>`;
-  };
-  const assigned = c ? fcSub(c.client) : '';
-  const dig = c && state.adj.dig ? adjDigDetail(c, state.adj.dig.dim, state.adj.dig.value) : '';
   const sideBlocks = state.adj.ships.map(ship => {
     const xsAll = list.filter(x => (x.vesselName || '—') === ship);
     const xs = qU ? xsAll.filter(x => matchKeys.has(x.key)) : xsAll;
@@ -6493,29 +8403,7 @@ function renderAdj() {
         </div>
         ${sideBlocks || (qU ? `<div class="dnote adj-side-empty">No match for “${esc(qSide)}”.</div>` : '')}
       </aside>
-      <section class="adj-content">${c ? `
-        <div class="adj-head">
-          <div><div class="adj-title">Cod Nave ${esc(c.vesselCode)} <span class="pill">${isAir(c) ? 'Air' : 'Sea'}</span></div>
-            <div class="dnote">${esc(c.vesselName || '')} · ${esc(c.containerNo)} · ${fmtBoxes(c.totalBoxes || 0)} boxes · ${esc(c.port || '')} · ETD ${fmt(c.etd) || '—'} · ETA ${fmt(etaEffectiveOf(c)) || '—'}</div></div>
-          <form class="adj-assign" id="adjForm">
-            <select id="adjClient" aria-label="Client for this container"><option value="">→ Assign client</option>
-              ${[...new Set([...PROGRAM.map(p => p.name), ...state.containers.filter(x => isOurOffice(x.client) && fcSub(x.client) && !programClientOf(x)).map(x => fcSub(x.client)).sort()])].map(n => `<option ${n === assigned ? 'selected' : ''}>${esc(n)}</option>`).join('')}
-              <option value="__new">New client… (type the name)</option></select>
-            <input id="adjNew" placeholder="New client name" autocomplete="off" hidden aria-label="New client name">
-            <button class="btn hot" type="submit">Save</button>${assigned ? '<button class="btn ghost" type="button" id="adjClear">Remove</button>' : ''}
-            <div class="dnote">Client in Tracking: <b>${esc(c.client)}</b>${fcSub(c.client) ? ' · LOF = Fruit Color' : ''}</div>
-          </form>
-        </div>
-        ${similarNote(c)}${lastSeasonNote(c)}
-        ${dig}
-        <p class="dnote">Click any value (label, variety, size…) to see what else that fruit carries.</p>
-        <div class="adj-grid">
-          ${card('Species', c.breakdown?.species, c.totalBoxes, 'species')}${card('Variety', c.breakdown?.variety, c.totalBoxes, 'variety')}
-          ${card('Label', c.breakdown?.label, c.totalBoxes, 'label')}${card('Cod. Envop', c.breakdown?.packaging, c.totalBoxes, 'packaging')}
-          ${card('Size', c.breakdown?.size, c.totalBoxes, 'size')}${card('Packing Name', c.breakdown?.plant, c.totalBoxes, 'plant')}
-          <div class="adj-full">${card('Grower', c.breakdown?.grower, c.totalBoxes, 'grower')}</div>
-        </div>` : ''}
-      </section>
+      <section class="adj-content">${c ? adjDetailHTML(c) : ''}</section>
     </div>`;
 }
 // Note: containers already sold (Sales City filled) whose fruit looks like this one, and where they were sold.
@@ -6574,6 +8462,18 @@ function lastSeasonNote(c) {
       ${x.parts.map(p => `<span>${p.t}: <b>${p.p}%</b></span>`).join('')}</div></details>`).join('')
     : '<div class="dnote">No container of last season is 50% similar or more.</div>'}</div></div>`;
 }
+/** datetime-local value: YYYY-MM-DDTHH:mm */
+function clearanceInputValue(v) {
+  const s = String(v || '').trim();
+  const m = s.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})/);
+  return m ? `${m[1]}T${m[2]}` : '';
+}
+/** Card label: dd-mm-yyyy HH:mm */
+function fmtClearance(v) {
+  const s = String(v || '').trim();
+  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/);
+  return m ? `${m[3]}-${m[2]}-${m[1]} ${m[4]}:${m[5]}` : s;
+}
 async function adjAssign(name) {
   const c = state.containers.find(x => x.key === state.adj.key); if (!c) return;
   if (!state.edit) { toast('Turn on Edit mode in Settings to assign clients.', true); return; }
@@ -6581,6 +8481,15 @@ async function adjAssign(name) {
   const n = U(name).replace(/^(?:FRUIT\s*COLOU?R|LOF)\s*-?\s*/, '').trim();
   const client = n ? `LOF - ${n}` : 'FRUIT COLOR';
   if (await patchContainer(c, { client })) { toast(`${c.vesselCode}: Client is now ${client}.`); renderAdj(); renderContainers(); if (!$('#progPanel').hidden) renderProgram(); }
+}
+async function adjSaveClearance() {
+  const c = state.containers.find(x => x.key === state.adj.key); if (!c) return;
+  if (!state.edit) { toast('Turn on Edit mode in Settings to set clearance time.', true); return; }
+  const clearanceTime = clearanceInputValue($('#adjClearance')?.value || '');
+  if (await patchContainer(c, { clearanceTime })) {
+    toast(clearanceTime ? `${c.vesselCode}: Clearance ${fmtClearance(clearanceTime)}.` : `${c.vesselCode}: Clearance time cleared.`);
+    renderAdj();
+  }
 }
 
 // ---------- V55 · Daily Market Prices (Market Report Diarios) ----------
@@ -8504,21 +10413,53 @@ const nwNorm = (w, species) => {
   if (/cherr/i.test(String(species || ''))) s = s.replace(/\b(\d+)\.0(\s*kg)\b/gi, '$1$2');
   return s;
 };
+/** Packing Type for one fruit line from combos (v2|species|variety|nw|pack|label|size|cat) — not container-wide top. */
+function packFromCombo(c, species, variety, label, size, netWeight) {
+  const wantSp = U(species), wantVa = U(variety), wantLb = U(label), wantSz = U(size);
+  const wantKg = kgOf(netWeight);
+  let best = '', bestBoxes = -1;
+  for (const [k, boxes] of Object.entries(c.combos || {})) {
+    if (!k.startsWith('v2|')) continue;
+    const [, sp, va, nw, pt, lb, sz] = k.split('|');
+    if (!pt || U(sp) !== wantSp || U(va) !== wantVa || U(lb) !== wantLb || U(sz) !== wantSz) continue;
+    if (wantKg != null && nw && kgOf(nw) != null && kgOf(nw) !== wantKg) continue;
+    const n = Number(boxes) || 0;
+    if (n >= bestBoxes) { bestBoxes = n; best = pt; }
+  }
+  return U(best);
+}
+/** Category from the matching combo when Despachos left Category empty on the cmp key. */
+function catFromCombo(c, species, variety, label, size, netWeight) {
+  const wantSp = U(species), wantVa = U(variety), wantLb = U(label), wantSz = U(size);
+  const wantKg = kgOf(netWeight);
+  for (const [k] of Object.entries(c.combos || {})) {
+    if (!k.startsWith('v2|')) continue;
+    const [, sp, va, nw, , lb, sz, cat] = k.split('|');
+    if (U(sp) !== wantSp || U(va) !== wantVa || U(lb) !== wantLb || U(sz) !== wantSz) continue;
+    if (wantKg != null && nw && kgOf(nw) != null && kgOf(nw) !== wantKg) continue;
+    if (String(cat || '').trim()) return U(cat);
+  }
+  return '';
+}
 // every Despachos line of a container: { market, species, variety, envase, category, label, size, netWeight, packType, vessel, boxes }
 function cmpLines(c) {
   const vessel = U(c.vesselName);
   const manCat = U(manVal(c, 'category')), manMarket = U(manVal(c, 'market'));
   const manPack = U(manVal(c, 'packType')), manEnv = U(manVal(c, 'packaging'));
   const bdPack = U(topBd(c, 'packType')), bdCat = U(topBd(c, 'category'));
-  const fillCat = (cat, label) => U(cat) || manCat || bdCat || catFromLabel(label) || '';
-  const fillPack = pack => U(pack) || manPack || bdPack || '';
+  const fillCat = (cat, label, species, variety, size, netWeight) =>
+    U(cat) || catFromCombo(c, species, variety, label, size, netWeight) || manCat || bdCat || catFromLabel(label) || '';
+  // Prefer per-line combo pack (fixes empty cmp packType wrongly filled with container topBd = Granel)
+  const fillPack = (pack, species, variety, label, size, netWeight) =>
+    packFromCombo(c, species, variety, label, size, netWeight) || U(pack) || manPack || bdPack || '';
   if (c.cmp && Object.keys(c.cmp).length) return Object.entries(c.cmp).map(([k, boxes]) => {
     const [, market, species, variety, envase, category, label, size, netWeight, packType] = k.split('|');
     return {
       market: U(market) || manMarket || NO_COL, species: U(species), variety: U(variety),
-      envase: U(envase) || manEnv || NO_COL, category: fillCat(category, label),
+      envase: U(envase) || manEnv || NO_COL,
+      category: fillCat(category, label, species, variety, size, netWeight),
       label: U(label), size: U(size), netWeight: nwNorm(netWeight, species || c.species),
-      packType: fillPack(packType), vessel, boxes,
+      packType: fillPack(packType, species, variety, label, size, netWeight), vessel, boxes,
     };
   });
   // loaded before market / envase code were read: they show up once the Despachos is uploaded again
@@ -8526,17 +10467,17 @@ function cmpLines(c) {
     const [, species, variety, netWeight, packType, label, size, category] = k.split('|');
     return {
       market: manMarket || NO_COL, species: U(species), variety: U(variety),
-      envase: manEnv || NO_COL, category: fillCat(category, label),
+      envase: manEnv || NO_COL, category: fillCat(category, label, species, variety, size, netWeight),
       label: U(label), size: U(size), netWeight: nwNorm(netWeight, species || c.species),
-      packType: fillPack(packType), vessel, boxes,
+      packType: fillPack(packType, species, variety, label, size, netWeight), vessel, boxes,
     };
   });
 }
-/** Strict match: Opening Prices Category + Packing Type must equal the Despachos line (after inference fills). */
+/** Match Opening Prices to Despachos line: size/species/variety/label required; Category/Pack only when both sides have them. */
 function cmpPriceHitsLine(l, p, c) {
   if (l.size !== U(p.size) || l.species !== U(p.species || c.species) || l.variety !== U(p.variety) || l.label !== U(p.label)) return false;
-  if (p.category && l.category !== U(p.category)) return false;
-  if (p.packType && l.packType !== U(p.packType)) return false;
+  if (p.category && l.category && l.category !== U(p.category)) return false;
+  if (p.packType && l.packType && l.packType !== U(p.packType)) return false;
   if (p.netWeight && l.netWeight && kgOf(l.netWeight) !== kgOf(p.netWeight)) return false;
   return true;
 }
@@ -8597,12 +10538,6 @@ function renderComparativa() {
     const total = x.bySz.get(z) || 0;
     return total > 0 && sold > 0 ? Math.round(sold / total * 1000) / 10 : null;
   };
-  // per size: best average of non-office clients (not FC / not LOF), to flag our office when below
-  const best = new Map();
-  for (const z of sizes) for (const x of cols) {
-    const l = x.pr.get(z); if (x.ours || !l || !l.length) continue;
-    const a = avg(l); if (a === null) continue; if (!best.has(z) || a > best.get(z).a) best.set(z, { a, x });
-  }
   // heat range per size (and for Total row): green = higher, red = lower, intensity by how far from the midpoint
   const rangeOf = avgs => {
     const nums = avgs.filter(n => n !== null && n !== undefined);
@@ -8628,23 +10563,59 @@ function renderComparativa() {
   // weighted average of the sizes shown that have prices (weight = boxes of that size); sizes without prices are left out
   const wavg = x => { let s = 0, b = 0; for (const z of sizes) { const l = x.pr.get(z), n = x.bySz.get(z) || 0, a = l?.length ? avg(l) : null; if (a !== null && n) { s += a * n; b += n; } } return b ? { a: Math.round(s / b * 10) / 10, b } : null; };
   const totalRange = rangeOf(cols.map(x => wavg(x)?.a ?? null));
-  // hover box of the Total price: weighted average for that Cod Nave, the boxes it covers and their share of the container
-  const wtip = (x, w) => `<b>Weighted average price · Cod Nave ${esc(x.c.vesselCode)}</b><br>¥${w.a} per box<br>Covers ${fmtBoxes(w.b)} boxes (sizes with prices)<br>${x.all ? Math.round(w.b / x.all * 1000) / 10 : 0}% of the ${fmtBoxes(x.all)} boxes in container ${esc(x.c.containerNo || '—')}`;
-  let lows = 0;
+  // V226 · LOF/FC lose to external → red; lose only to another LOF/FC → orange
+  const loseFlag = (x, z, a) => {
+    if (!isLofClient(x.c.client) && !isFC(x.c.client)) return '';
+    if (a === null) return '';
+    const beaters = cols.filter(o => o !== x).map(o => {
+      const ol = o.pr.get(z) || [];
+      return { o, a: ol.length ? avg(ol) : null };
+    }).filter(t => t.a !== null && t.a > a);
+    if (!beaters.length) return '';
+    if (beaters.some(t => !t.o.ours)) return 'low';       // vs non-LOF / non-office → red
+    if (beaters.some(t => t.o.ours)) return 'low-lof';  // vs other LOF/FC only → orange
+    return '';
+  };
+  state.cmp.priceDetail = new Map();
+  let lowsExt = 0, lowsLof = 0;
   const cell = (x, z) => {
     const b = x.bySz.get(z) || 0, l = x.pr.get(z) || [];
-    let tip = l.map(p => `${fmt(p.d)}: ${p.txt}`).join('\n');
-    const a = l.length ? avg(l) : null, o = best.get(z);
-    const pct = soldPctFor(x, z);
-    const low = x.ours && a !== null && o && a < o.a;
-    if (low) { lows++; tip += `\n\n▼ ¥${Math.round((o.a - a) * 10) / 10} below ${o.x.c.client || '—'} · ${o.x.c.vesselCode} (¥${o.a})`; }
-    if (pct != null && pct < 100) tip += `\n\n⚠ Only ${pct}% of this size sold so far (weighted avg on sold boxes).`;
+    const a = l.length ? avg(l) : null;
+    const pctSize = soldPctFor(x, z);
+    const flag = loseFlag(x, z, a);
+    if (flag === 'low') lowsExt++;
+    if (flag === 'low-lof') lowsLof++;
     const heat = heatOf(a, rangeBySize.get(z));
-    if (a !== null && rangeBySize.get(z)) {
-      const r = rangeBySize.get(z);
-      tip += `\n\nHeat vs same size (filters): ¥${r.min}–¥${r.max} · ${heat.cls === 'hi' ? 'higher' : heat.cls === 'lo' ? 'lower' : 'mid'} among containers shown`;
+    const boxesSold = l.reduce((s, p) => s + (p.boxes > 0 ? p.boxes : 0), 0);
+    const ranked = cols.map(o => {
+      const ol = o.pr.get(z) || [];
+      const oa = ol.length ? avg(ol) : null;
+      return oa === null ? null : {
+        key: o.c.key, client: o.c.client || '—', vesselCode: o.c.vesselCode, containerNo: o.c.containerNo || '—',
+        ours: !!o.ours, lof: isLofClient(o.c.client), avg: oa,
+        boxesSold: ol.reduce((s, p) => s + (p.boxes > 0 ? p.boxes : 0), 0),
+        sizeBoxes: o.bySz.get(z) || 0,
+      };
+    }).filter(Boolean).sort((p, q) => q.avg - p.avg || String(p.vesselCode).localeCompare(String(q.vesselCode), undefined, { numeric: true }));
+    const rank = ranked.findIndex(r => r.key === x.c.key) + 1;
+    const peers = ranked.filter(r => r.key !== x.c.key);
+    const detailKey = `${x.c.key}||${z}`;
+    if (a !== null) {
+      state.cmp.priceDetail.set(detailKey, {
+        key: x.c.key, vesselCode: x.c.vesselCode, containerNo: x.c.containerNo || '—', client: x.c.client || '—',
+        size: z, avg: a, boxesSold, sizeBoxes: b,
+        containerPct: pctSold(x.c) || '—',
+        sizeSoldPct: pctSize,
+        days: l.map(p => ({ d: p.d, n: p.n, boxes: p.boxes, txt: p.txt })),
+        rank: rank || null, rankOf: ranked.length, ranked, peers, flag,
+      });
     }
-    return `<td class="b g ${x.fc || x.ours ? 'fc' : ''}">${b ? fmtBoxes(b) : ''}</td><td class="p ${x.fc || x.ours ? 'fc' : ''} ${low ? 'low' : ''} ${heat.cls}"${heat.style ? ` style="${heat.style}"` : ''} title="${esc(tip)}">${a !== null ? `${low ? '▼ ' : ''}¥${a}${l.length > 1 || (l[0]?.boxes > 0) ? `<small>w.avg${pct != null && pct < 100 ? ` · ${pct}% sold` : ''}</small>` : ''}${low ? `<small>best other ¥${o.a}</small>` : ''}` : ''}</td>`;
+    const mark = flag === 'low' ? '▼ ' : flag === 'low-lof' ? '▾ ' : '';
+    const style = flag === 'low-lof'
+      ? 'background:rgba(232,140,40,0.55);color:#1a1000'
+      : (heat.style || '');
+    const heatCls = flag === 'low-lof' ? '' : heat.cls;
+    return `<td class="b g ${x.fc || x.ours ? 'fc' : ''}">${b ? fmtBoxes(b) : ''}</td><td class="p ${a !== null ? 'has-price' : ''} ${x.fc || x.ours ? 'fc' : ''} ${flag} ${heatCls}"${style ? ` style="${style}"` : ''}${a !== null ? ` data-cmpprice="${esc(detailKey)}"` : ''}>${a !== null ? `${mark}¥${a}${l.length > 1 || (l[0]?.boxes > 0) ? `<small>w.avg${pctSize != null && pctSize < 100 ? ` · ${pctSize}% sold` : ''}</small>` : ''}${flag === 'low' ? `<small>below non-LOF</small>` : flag === 'low-lof' ? `<small>below other LOF</small>` : ''}` : ''}</td>`;
   };
   const table = !cols.length ? '<p class="dnote">No boxes for the selected filters.</p>' : `<div class="cg-wrap"><table class="cg-t">
     <thead><tr><th rowspan="2" class="sz">Size</th>${cols.map(x => `<th colspan="2" class="g ${x.fc ? 'fc' : ''}"><b>${esc(x.c.vesselCode)}</b> · ${esc(x.c.containerNo || '—')}<small>${esc(x.c.client || '—')}</small>${String(x.c.salesCity || '').trim() ? `<small>${esc(String(x.c.salesCity).trim())}</small>` : ''}<small>${esc(x.c.vesselName || '')}</small></th>`).join('')}</tr>
@@ -8652,13 +10623,35 @@ function renderComparativa() {
     <tbody>${sizes.map(z => `<tr class="${state.cmp.pinSz?.has(z) ? 'pin' : ''}" data-sz="${esc(z)}"><td class="sz" title="Click size to pin / unpin this row">${esc(z)}</td>${cols.map(x => cell(x, z)).join('')}</tr>`).join('')}</tbody>
     <tfoot><tr><td class="sz">Total</td>${cols.map(x => {
       const w = wavg(x); const heat = heatOf(w?.a ?? null, totalRange);
-      return `<td class="b g ${x.fc ? 'fc' : ''}">${fmtBoxes(x.total)}</td><td class="p ${x.fc ? 'fc' : ''} ${heat.cls}"${heat.style ? ` style="${heat.style}"` : ''}${w ? ` data-tip="${esc(wtip(x, w))}"` : ''}>${w ? `¥${w.a}` : ''}</td>`;
+      const tKey = w ? `${x.c.key}||__TOTAL__` : '';
+      if (w) {
+        const peersT = cols.filter(o => o !== x && wavg(o)).map(o => {
+          const ow = wavg(o);
+          return { key: o.c.key, client: o.c.client || '—', vesselCode: o.c.vesselCode, containerNo: o.c.containerNo || '—', ours: !!o.ours, lof: isLofClient(o.c.client), avg: ow.a, boxesSold: ow.b, sizeBoxes: o.total };
+        }).sort((p, q) => q.avg - p.avg);
+        const rankedT = [{ key: x.c.key, client: x.c.client || '—', vesselCode: x.c.vesselCode, containerNo: x.c.containerNo || '—', ours: !!x.ours, lof: isLofClient(x.c.client), avg: w.a, boxesSold: w.b, sizeBoxes: x.total }, ...peersT]
+          .sort((p, q) => q.avg - p.avg);
+        state.cmp.priceDetail.set(tKey, {
+          key: x.c.key, vesselCode: x.c.vesselCode, containerNo: x.c.containerNo || '—', client: x.c.client || '—',
+          size: 'TOTAL (filtered sizes)', avg: w.a, boxesSold: w.b, sizeBoxes: x.total,
+          containerPct: pctSold(x.c) || '—', sizeSoldPct: null,
+          days: sizes.flatMap(z => (x.pr.get(z) || []).map(p => ({ d: p.d, n: p.n, boxes: p.boxes, txt: `${z} · ${p.txt}` }))),
+          rank: rankedT.findIndex(r => r.key === x.c.key) + 1, rankOf: rankedT.length, ranked: rankedT, peers: peersT, flag: '',
+        });
+      }
+      return `<td class="b g ${x.fc ? 'fc' : ''}">${fmtBoxes(x.total)}</td><td class="p ${w ? 'has-price' : ''} ${x.fc ? 'fc' : ''} ${heat.cls}"${heat.style ? ` style="${heat.style}"` : ''}${w ? ` data-cmpprice="${esc(tKey)}"` : ''}>${w ? `¥${w.a}` : ''}</td>`;
     }).join('')}</tr></tfoot></table></div>`;
+  const lowNotes = [
+    lowsExt ? `▼ ${lowsExt} LOF / Fruit Color price${lowsExt === 1 ? '' : 's'} below a non-LOF client (red).` : '',
+    lowsLof ? `▾ ${lowsLof} LOF / Fruit Color price${lowsLof === 1 ? '' : 's'} below another LOF / office client (orange).` : '',
+  ].filter(Boolean).join(' ');
   $('#cmpBody').innerHTML = `<div class="cf">${filters}</div>
-    <p class="dnote">${cols.length} container${cols.length === 1 ? '' : 's'} · ${fmtBoxes(cols.reduce((a, x) => a + x.total, 0))} boxes (Despachos). Cod Nave columns stay visible even without prices so you can compare fruit. Opening Prices = <b>box-weighted</b> average of every price in Tracking (all days) for fruit that passes the filters; blank = no price yet. Green = higher / red = lower among containers for that size. Hover a price to see each day.${noPriceSz ? ` ${noPriceSz} size${noPriceSz === 1 ? '' : 's'} still without Opening Prices.` : pricedSz ? '' : ' No Opening Prices yet for this filter — boxes only.'}</p>
-    ${lows ? `<p class="cmp-low">▼ ${lows} Fruit Color / LOF average${lows === 1 ? '' : 's'} below a non-LOF client for the same size.</p>` : ''}
+    <p class="dnote">${cols.length} container${cols.length === 1 ? '' : 's'} · ${fmtBoxes(cols.reduce((a, x) => a + x.total, 0))} boxes (Despachos). Opening Prices = <b>box-weighted</b> average (all days) for fruit that passes the filters. <b>Click a price</b> for details (up to <b>2</b> at once). Orange = LOF below other LOF; red = LOF below non-LOF.${noPriceSz ? ` ${noPriceSz} size${noPriceSz === 1 ? '' : 's'} still without Opening Prices.` : pricedSz ? '' : ' No Opening Prices yet for this filter — boxes only.'}</p>
+    ${lowNotes ? `<p class="cmp-low">${lowNotes}</p>` : ''}
     ${table}`;
+  // Keep open price cards across filter re-renders only if keys still exist (re-bind after render)
   placeCfPop();
+  placeAllCmpPricePops();
   if (state.cmp.open === 'vessel') {
     const inp = document.querySelector('.cf-search[data-cfsearch="vessel"]');
     if (inp) {
@@ -8667,6 +10660,152 @@ function renderComparativa() {
       try { inp.setSelectionRange(len, len); } catch { /* ignore */ }
     }
   }
+}
+/** Up to 2 Comparison price cards open at once (order = open order). */
+if (!state.cmp.openPrices) state.cmp.openPrices = []; // [{ key, detailKey, detail }]
+function cmpPricePopHost() {
+  let host = $('#cmpPricePops');
+  if (!host) {
+    host = document.createElement('div');
+    host.id = 'cmpPricePops';
+    document.body.appendChild(host);
+  }
+  return host;
+}
+function cmpPricePopEl(key) {
+  return [...document.querySelectorAll('.cmp-price-pop')].find(el => el.dataset.cmpkey === key);
+}
+function closeCmpPricePop(key) {
+  if (key == null) {
+    state.cmp.openPrices = [];
+    cmpPricePopHost().innerHTML = '';
+    return;
+  }
+  state.cmp.openPrices = (state.cmp.openPrices || []).filter(p => p.key !== key);
+  cmpPricePopEl(key)?.remove();
+}
+/** Keep the whole card inside the viewport (flip above / clamp / max-height scroll). */
+function placeCmpPricePop(el, anchor) {
+  if (!el) return;
+  const m = 8;
+  const maxW = Math.min(400, innerWidth - m * 2);
+  el.style.width = maxW + 'px';
+  el.style.maxHeight = (innerHeight - m * 2) + 'px';
+  el.style.left = m + 'px';
+  el.style.top = m + 'px';
+  let h = el.offsetHeight;
+  const r = anchor?.getBoundingClientRect?.() || { left: m, right: m + maxW, top: m, bottom: m + 40 };
+  const below = innerHeight - r.bottom - m;
+  const above = r.top - m;
+  let top;
+  if (h <= below - 6) top = r.bottom + 6;
+  else if (h <= above - 6) top = r.top - 6 - h;
+  else if (below >= above) {
+    el.style.maxHeight = Math.max(140, below - 6) + 'px';
+    h = el.offsetHeight;
+    top = r.bottom + 6;
+  } else {
+    el.style.maxHeight = Math.max(140, above - 6) + 'px';
+    h = el.offsetHeight;
+    top = Math.max(m, r.top - 6 - h);
+  }
+  top = Math.max(m, Math.min(top, innerHeight - h - m));
+  const left = Math.max(m, Math.min(r.left, innerWidth - maxW - m));
+  el.style.top = top + 'px';
+  el.style.left = left + 'px';
+  // Final clamp after scrollbars / font metrics
+  requestAnimationFrame(() => {
+    const rr = el.getBoundingClientRect();
+    let t = rr.top, l = rr.left;
+    if (rr.bottom > innerHeight - m) t = Math.max(m, innerHeight - rr.height - m);
+    if (rr.right > innerWidth - m) l = Math.max(m, innerWidth - rr.width - m);
+    if (t < m) t = m;
+    if (l < m) l = m;
+    if (rr.height > innerHeight - m * 2) el.style.maxHeight = (innerHeight - m * 2) + 'px';
+    el.style.top = t + 'px';
+    el.style.left = l + 'px';
+  });
+}
+function placeAllCmpPricePops() {
+  const opens = state.cmp.openPrices || [];
+  if (opens.length === 2) {
+    // Side-by-side: both fully on screen
+    const m = 8, gap = 10;
+    const eachW = Math.min(400, Math.floor((innerWidth - m * 2 - gap) / 2));
+    const maxH = innerHeight - m * 2;
+    opens.forEach((p, i) => {
+      const el = cmpPricePopEl(p.key);
+      if (!el) return;
+      el.style.width = eachW + 'px';
+      el.style.maxHeight = maxH + 'px';
+      el.style.left = (m + i * (eachW + gap)) + 'px';
+      el.style.top = m + 'px';
+    });
+    return;
+  }
+  for (const p of opens) {
+    const el = cmpPricePopEl(p.key);
+    if (!el) continue;
+    const cell = [...document.querySelectorAll('td.p[data-cmpprice]')].find(td => td.dataset.cmpprice === p.detailKey);
+    placeCmpPricePop(el, cell);
+  }
+}
+function renderCmpPriceCard(detail) {
+  const ord = n => { const s = ['th', 'st', 'nd', 'rd'], v = n % 100; return n + (s[(v - 20) % 10] || s[v] || s[0]); };
+  const daysHtml = (detail.days || []).length
+    ? `<table class="cmp-price-days"><thead><tr><th>Date</th><th>Price</th><th>Boxes</th><th>Detail</th></tr></thead><tbody>${
+      detail.days.slice().sort((a, b) => String(a.d).localeCompare(String(b.d))).map(p =>
+        `<tr><td>${esc(fmt(p.d))}</td><td class="num">¥${esc(String(p.n))}</td><td class="num">${p.boxes > 0 ? fmtBoxes(p.boxes) : '—'}</td><td>${esc(p.txt || '')}</td></tr>`
+      ).join('')
+    }</tbody></table>`
+    : '<p class="dnote">No day breakdown.</p>';
+  const peersHtml = (detail.peers || []).length
+    ? `<ul class="cmp-price-peers">${detail.peers.map(p =>
+      `<li><b>${esc(p.client)}</b> · ${esc(p.vesselCode)} · ${esc(p.containerNo)} · ¥${p.avg}${p.lof || p.ours ? ' <small>(LOF/office)</small>' : ''} · ${fmtBoxes(p.boxesSold)} bx sold</li>`
+    ).join('')}</ul>`
+    : '<p class="dnote">No other clients with this size under the current filters.</p>';
+  const rankHtml = detail.rank && detail.rankOf
+    ? `<p><b>Ranking:</b> ${ord(detail.rank)} of ${detail.rankOf} (highest price = 1st) for size ${esc(detail.size)}.</p>
+       <ol class="cmp-price-rank">${(detail.ranked || []).map(r =>
+         `<li class="${r.key === detail.key ? 'me' : ''}">${esc(r.client)} · ${esc(r.vesselCode)} · ¥${r.avg}</li>`
+       ).join('')}</ol>`
+    : '';
+  return `<div class="cmp-price-card">
+    <button type="button" class="x" data-cmppriceclose aria-label="Close">×</button>
+    <h3>¥${esc(String(detail.avg))} · ${esc(detail.client)} · ${esc(detail.vesselCode)}</h3>
+    <p class="dnote">${esc(detail.containerNo)} · Size <b>${esc(detail.size)}</b>${detail.flag === 'low' ? ' · <span class="cmp-flag-red">below non-LOF</span>' : detail.flag === 'low-lof' ? ' · <span class="cmp-flag-orange">below other LOF</span>' : ''}</p>
+    <p><b>Boxes sold at this price:</b> ${fmtBoxes(detail.boxesSold)}${detail.sizeBoxes ? ` <small>(of ${fmtBoxes(detail.sizeBoxes)} boxes of this size in filters)</small>` : ''}</p>
+    <p><b>Percentage of container sold:</b> ${esc(String(detail.containerPct || '—'))}</p>
+    <h4>Other clients (same filters / size)</h4>
+    ${peersHtml}
+    <h4>Price ranking</h4>
+    ${rankHtml || '<p class="dnote">Only this container has a price for this size.</p>'}
+    <h4>Dates that compose this price</h4>
+    ${daysHtml}
+  </div>`;
+}
+function openCmpPricePop(detail, anchor, detailKey) {
+  if (!detail) return;
+  const key = detailKey || `${detail.key}||${detail.size}`;
+  if (!state.cmp.openPrices) state.cmp.openPrices = [];
+  // Toggle off if same price clicked again
+  if (state.cmp.openPrices.some(p => p.key === key)) {
+    closeCmpPricePop(key);
+    placeAllCmpPricePops();
+    return;
+  }
+  // Max 2: drop the oldest
+  while (state.cmp.openPrices.length >= 2) {
+    closeCmpPricePop(state.cmp.openPrices[0].key);
+  }
+  state.cmp.openPrices.push({ key, detailKey: key, detail });
+  const el = document.createElement('div');
+  el.className = 'cmp-price-pop';
+  el.dataset.cmpkey = key;
+  el.innerHTML = renderCmpPriceCard(detail);
+  cmpPricePopHost().appendChild(el);
+  if (state.cmp.openPrices.length === 1) placeCmpPricePop(el, anchor);
+  else placeAllCmpPricePops();
 }
 // keep the open filter box fully on screen and above everything (flips up / left when there is no room)
 function placeCfPop() {
@@ -8683,7 +10822,8 @@ function placeCfPop() {
   pop.style.top = Math.max(m, top) + 'px';
   pop.style.left = Math.max(m, Math.min(r.left, innerWidth - w - m)) + 'px';
 }
-addEventListener('resize', placeCfPop); addEventListener('scroll', placeCfPop, true);
+addEventListener('resize', () => { placeCfPop(); placeAllCmpPricePops(); });
+addEventListener('scroll', () => { placeCfPop(); placeAllCmpPricePops(); }, true);
 
 // V170 · Comparison Vessel filter: type to narrow the chip list
 document.addEventListener('input', e => {
@@ -8764,6 +10904,22 @@ document.addEventListener('click', e => {
   const t = e.target.closest('.sidetab'); if (t) { const p = $('#' + t.dataset.panel); p.hidden ? openPanel(t.dataset.panel) : closePanels(); return; }
   if (e.target.closest('.sp-close')) { closePanels(); return; }
   if (e.target.closest('[data-adjvessels]')) { openAdjVesselPicker(); return; }
+  const adjView = e.target.closest('[data-adjview]');
+  if (adjView) {
+    state.adj.view = adjView.dataset.adjview === 'manifest' ? 'manifest' : 'classic';
+    state.adj.dig = null;
+    if (state.adj.view !== 'manifest') closeAdjManDetail();
+    renderAdj();
+    return;
+  }
+  const mcard = e.target.closest('[data-adjmkey]');
+  if (mcard) {
+    state.adj.dig = null;
+    openAdjManDetail(mcard.dataset.adjmkey);
+    document.querySelectorAll('.adj-mcard.on').forEach(el => el.classList.remove('on'));
+    mcard.classList.add('on');
+    return;
+  }
   const it = e.target.closest('.adj-item');
   if (it) {
     // V170 · keep left list scroll where it was (do not jump to top)
@@ -8782,6 +10938,24 @@ document.addEventListener('click', e => {
     renderAdj(); return;
   }
   if (e.target.id === 'adjClear') { adjAssign(''); return; }
+  if (e.target.id === 'adjClearanceSave') { adjSaveClearance(); return; }
+  // V226/V227 · Comparison: click price → up to 2 detail panels (× closes one; click same price toggles)
+  const cmpClose = e.target.closest('[data-cmppriceclose]');
+  if (cmpClose) {
+    e.preventDefault();
+    const pop = cmpClose.closest('.cmp-price-pop');
+    closeCmpPricePop(pop?.dataset.cmpkey);
+    placeAllCmpPricePops();
+    return;
+  }
+  const cgPrice = e.target.closest('td.p[data-cmpprice]');
+  if (cgPrice) {
+    e.preventDefault();
+    const detailKey = cgPrice.dataset.cmpprice;
+    const detail = state.cmp.priceDetail?.get(detailKey);
+    openCmpPricePop(detail, cgPrice, detailKey);
+    return;
+  }
   // V160 · Comparison: click Size (calibre) to pin / unpin the row
   const cgsz = e.target.closest('.cg-t tbody td.sz');
   if (cgsz) {
@@ -8939,11 +11113,26 @@ addEventListener('resize', () => {
     drawMktChart($('#mktCanvas'), mktChartSeries(rows), vol, state.mkt.weatherData);
   }
 });
-document.addEventListener('submit', e => { if (e.target.id === 'adjForm') { e.preventDefault(); adjAssign($('#adjClient').value === '__new' ? $('#adjNew').value : $('#adjClient').value); } });
+document.addEventListener('submit', e => {
+  if (e.target.id === 'adjForm') {
+    e.preventDefault();
+    const name = $('#adjClient').value === '__new' ? $('#adjNew').value : $('#adjClient').value;
+    adjAssign(name);
+  }
+});
 document.addEventListener('change', e => {
   if (e.target.id === 'adjClient') { const n = $('#adjNew'); n.hidden = e.target.value !== '__new'; if (!n.hidden) n.focus(); }
 });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && document.querySelector('.sidepanel:not([hidden])') && !document.querySelector('.opbox, .fpop')) closePanels(); });
+// V250 · Manifest detail: ← → next / previous Cod Nave
+document.addEventListener('keydown', e => {
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  if (!state.adj?.manOpen || state.adj.view !== 'manifest') return;
+  if (!document.querySelector('.adj-man-dlg')) return;
+  const t = e.target;
+  if (t && (t.closest('input, textarea, select') || t.isContentEditable)) return;
+  if (adjManifestNav(e.key === 'ArrowRight' ? 1 : -1)) e.preventDefault();
+});
 
 // =====================================================================================
 // Phone (view-only link on a phone): Sales Start filter, Pallet Finder, Notes, long-press copy / paste
@@ -10177,32 +12366,105 @@ document.addEventListener('keydown', e => {
 });
 
 // ---------- V189 · Agrosta (Random / Soft / Sensitive Batch → Firmeza Documento Madre) ----------
+// V235 · Agrosta: one centered box form → then Random | Sensitive | Soft Excel panels
 const AGROSTA_BATCHES = [
-  { id: 'random', title: 'Random Batch', batch: 'Random Batch', cls: '' },
-  { id: 'soft', title: 'Soft Batch', batch: 'Soft Batch', cls: 'soft' },
-  { id: 'sensitive', title: 'Sensitive Batch', batch: 'Sensitive Batch', cls: 'sensitive' },
+  { id: 'random', title: 'Random', batch: 'Random Batch', cls: '' },
+  { id: 'sensitive', title: 'Sensitive', batch: 'Sensitive Batch', cls: 'sensitive' },
+  { id: 'soft', title: 'Soft', batch: 'Soft Batch', cls: 'soft' },
 ];
-state.agrosta = { random: agrostaBlank(), soft: agrostaBlank(), sensitive: agrostaBlank() };
 
-function agrostaBlank() {
+function agrostaSessionBlank() {
   return {
-    sampleType: '', // gesex | competencia
-    boxNumber: '', vesselCode: '', container: null, palletN: '', fruit: null,
-    fruits: [], fruitConfirmed: false, fruitEditing: false,
-    preview: [], excelBase64: '', fileName: '', lastAvg: null,
+    boxNumber: '', sampleType: '', vesselCode: '', container: null, palletN: '',
+    fruit: null, fruits: [], fruitConfirmed: false, fruitEditing: false,
+    boxConfirmed: false,
     exportadora: '', compLabel: '', compCalibre: '', compVariety: '', compCity: '',
   };
 }
+function agrostaBatchBlank() {
+  return { preview: [], excelBase64: '', fileName: '', lastAvg: null, loadedOk: false };
+}
+function agrostaInitState() {
+  return {
+    session: agrostaSessionBlank(),
+    random: agrostaBatchBlank(),
+    sensitive: agrostaBatchBlank(),
+    soft: agrostaBatchBlank(),
+  };
+}
+state.agrosta = agrostaInitState();
 
 function agrostaDurofelAvg(preview) {
   const vals = (preview || []).map(p => Number(p.durofel)).filter(Number.isFinite);
   if (!vals.length) return null;
   return Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 10) / 10;
 }
+/** Random batch label from average: Soft <65 · Sensitive >65–70 · Firm >70–75 · Extremely firm >75 */
+function agrostaRandomClass(avg) {
+  const d = Number(avg);
+  if (!Number.isFinite(d)) return '';
+  if (d < 65) return 'Soft';
+  if (d <= 70) return 'Sensitive'; // includes 65 (boundary Soft/Sensitive)
+  if (d <= 75) return 'Firm';
+  return 'Extremely firm';
+}
+function agrostaSoftInRange(avg) {
+  const d = Number(avg);
+  return Number.isFinite(d) && d < 65;
+}
+function agrostaSensitiveInRange(avg) {
+  const d = Number(avg);
+  return Number.isFinite(d) && d > 65 && d <= 70;
+}
 
+function agrostaResetAll() {
+  state.agrosta = agrostaInitState();
+  toast('Agrosta reset');
+  renderAgrosta();
+}
 function agrostaResetCard(id) {
-  state.agrosta[id] = agrostaBlank();
-  toast('Card reset');
+  if (!state.agrosta[id]) return;
+  state.agrosta[id] = agrostaBatchBlank();
+  toast(`${AGROSTA_BATCHES.find(b => b.id === id)?.title || id} reset`);
+  renderAgrosta();
+}
+/** After loading Excels: same Gesex/Competitor + Cod Nave, next box # → pick pallet → confirm → new measurements. */
+function agrostaHasLoadedAny() {
+  return AGROSTA_BATCHES.some(b => state.agrosta[b.id]?.loadedOk);
+}
+function agrostaNextBox() {
+  const s = state.agrosta.session;
+  if (!s?.boxConfirmed) { toast('Confirm the current box first.', true); return; }
+  if (!agrostaHasLoadedAny()) { toast('Load at least one Durofel Excel first.', true); return; }
+  const n = parseInt(String(s.boxNumber || '').replace(/[^\d]/g, ''), 10);
+  const next = Number.isFinite(n) && n > 0 ? String(n + 1) : '2';
+  const kept = {
+    sampleType: s.sampleType,
+    vesselCode: s.vesselCode,
+    container: s.container,
+    exportadora: s.exportadora,
+    compLabel: s.compLabel,
+    compCalibre: s.compCalibre,
+    compVariety: s.compVariety,
+    compCity: s.compCity,
+  };
+  state.agrosta = {
+    session: {
+      ...agrostaSessionBlank(),
+      ...kept,
+      boxNumber: next,
+      boxConfirmed: false,
+      palletN: '',
+      fruit: null,
+      fruits: [],
+      fruitConfirmed: false,
+      fruitEditing: false,
+    },
+    random: agrostaBatchBlank(),
+    sensitive: agrostaBatchBlank(),
+    soft: agrostaBatchBlank(),
+  };
+  toast(`Box ${next} · same ${kept.sampleType === 'gesex' ? 'Gesex + Cod Nave' : 'Competitor'} — choose pallet, then Confirm box`);
   renderAgrosta();
 }
 
@@ -10229,7 +12491,6 @@ function agrostaFruitOptions(p) {
   if (!labels.length) labels = [{ name: U(p.label) || '—', boxes: p.boxes || 0 }];
   if (!varieties.length) varieties = [{ name: U(p.variety) || '—', boxes: p.boxes || 0 }];
   if (!growers.length) growers = [{ name: '', boxes: 0 }];
-  // cartesian of dims that matter; keep grower as dominant when single
   const out = [];
   for (const v of varieties) {
     for (const l of labels) {
@@ -10246,7 +12507,6 @@ function agrostaFruitOptions(p) {
       }
     }
   }
-  // de-dupe
   const seen = new Set();
   return out.filter(f => {
     const k = [f.variety, f.label, f.size, f.growerCode].join('|');
@@ -10269,283 +12529,330 @@ function agrostaShipment(c) {
   return (isAir(c) ? 'A' : 'M') + digits;
 }
 
+function agrostaReadWizardFields() {
+  const s = state.agrosta.session;
+  const root = $('#agrostaWizard');
+  if (!root || !s) return;
+  const box = root.querySelector('[data-ag-box]');
+  const code = root.querySelector('[data-ag-code]');
+  if (box) s.boxNumber = String(box.value || '').trim();
+  if (code) s.vesselCode = String(code.value || '').trim();
+  if (s.sampleType === 'competencia') {
+    s.exportadora = String(root.querySelector('[data-ag-exporter]')?.value || '').trim();
+    s.compLabel = String(root.querySelector('[data-ag-complabel]')?.value || '').trim();
+    s.compCalibre = String(root.querySelector('[data-ag-compcalibre]')?.value || '').trim();
+    s.compVariety = String(root.querySelector('[data-ag-compvariety]')?.value || '').trim();
+    s.compCity = String(root.querySelector('[data-ag-compcity]')?.value || '').trim();
+  }
+}
+
+function agrostaCanConfirmBox() {
+  const s = state.agrosta.session;
+  if (!s?.boxNumber || !s.sampleType) return false;
+  if (s.sampleType === 'gesex') {
+    return !!(s.container && s.palletN && s.fruit && s.fruitConfirmed && !s.fruitEditing);
+  }
+  if (s.sampleType === 'competencia') {
+    return !!(s.exportadora && s.compLabel && s.compCalibre && s.compVariety && s.compCity);
+  }
+  return false;
+}
+
+function agrostaCanLoad(id) {
+  const s = state.agrosta.session;
+  const st = state.agrosta[id];
+  if (!s?.boxConfirmed || !st?.preview?.length || !st.excelBase64) return false;
+  if (st.loadedOk) return false;
+  return true;
+}
+
+function agrostaFruitConfirmBar(s) {
+  if (!s.fruit) return '';
+  if (s.fruitConfirmed && !s.fruitEditing) {
+    return `<div class="agrosta-confirm ok">Fruit accepted · GESEX · ${esc(s.fruit.label || '—')}
+      <button type="button" class="btn ghost" data-ag-fruit-edit>Edit</button>
+    </div>`;
+  }
+  if (s.fruitEditing) {
+    const f = s.fruit;
+    return `<div class="agrosta-edit">
+      <div class="agrosta-fields agrosta-fields-2">
+        <label>Variety<input type="text" data-ag-edit-variety value="${esc(f.variety || '')}"></label>
+        <label>Label<input type="text" data-ag-edit-label value="${esc(f.label || '')}"></label>
+        <label>Size<input type="text" data-ag-edit-size value="${esc(f.size || '')}"></label>
+        <label>Grower code<input type="text" data-ag-edit-grower value="${esc(f.growerCode || '')}"></label>
+      </div>
+      <div class="agrosta-confirm-acts">
+        <button type="button" class="btn hot" data-ag-fruit-accept>Accept</button>
+        <button type="button" class="btn ghost" data-ag-fruit-cancel>Cancel</button>
+      </div>
+    </div>`;
+  }
+  return `<div class="agrosta-confirm-acts">
+      <button type="button" class="btn hot" data-ag-fruit-accept>Accept</button>
+      <button type="button" class="btn ghost" data-ag-fruit-edit>Edit</button>
+    </div>`;
+}
+
+function agrostaStatusHTML(id, st) {
+  const avg = st.preview?.length ? agrostaDurofelAvg(st.preview) : st.lastAvg;
+  if (avg == null || avg === '') return '';
+  let extra = '';
+  if (id === 'random') {
+    const cls = agrostaRandomClass(avg);
+    extra = cls ? `<div class="agrosta-range ok">Found as <b>${esc(cls)}</b></div>` : '';
+  } else if (id === 'soft') {
+    const ok = agrostaSoftInRange(avg);
+    extra = `<div class="agrosta-range ${ok ? 'ok' : 'bad'}">${ok ? 'Dentro de rango' : 'Fuera de rango'} <small>(Soft &lt;65)</small></div>`;
+  } else if (id === 'sensitive') {
+    const ok = agrostaSensitiveInRange(avg);
+    extra = `<div class="agrosta-range ${ok ? 'ok' : 'bad'}">${ok ? 'Dentro de rango' : 'Fuera de rango'} <small>(Sensitive &gt;65–70)</small></div>`;
+  }
+  return `<div class="agrosta-avg-big"><span>Durofel avg</span><b>${esc(avg)}</b></div>${extra}`;
+}
+
+function agrostaFileDropHTML(b, st) {
+  const success = st.loadedOk
+    ? `<div class="agrosta-loaded-msg">Data cargada exitosamente</div>`
+    : '';
+  return `<div class="agrosta-drop${st.fileName ? ' has-file' : ''}${st.loadedOk ? ' loaded' : ''}" data-ag-drop="${esc(b.id)}">
+      <div class="agrosta-drop-title">Durofel % Excel</div>
+      ${success || `<div class="agrosta-drop-hint">Drag Excel here or choose a file</div>
+      <input type="file" accept=".xlsx,.xls,.csv" data-ag-file="${esc(b.id)}" ${st.loadedOk ? 'disabled' : ''}>
+      ${st.fileName && !st.loadedOk ? `<small>${esc(st.fileName)} · ${st.preview.length} readings</small>` : ''}`}
+    </div>`;
+}
+
+function agrostaWizardHTML() {
+  const s = state.agrosta.session;
+  const typeBlock = `<div class="agrosta-block">
+      <span>2 · Sample type</span>
+      <div class="agrosta-type">
+        <button type="button" class="agrosta-type-btn${s.sampleType === 'gesex' ? ' on' : ''}" data-ag-type="gesex">Gesex box</button>
+        <button type="button" class="agrosta-type-btn${s.sampleType === 'competencia' ? ' on' : ''}" data-ag-type="competencia">Competitor box</button>
+      </div>
+    </div>`;
+  const boxField = `<div class="agrosta-fields">
+      <label>1 · Box number<input type="text" inputmode="numeric" data-ag-box value="${esc(s.boxNumber)}" placeholder="1"></label>
+    </div>`;
+
+  let mid = '';
+  if (s.sampleType === 'gesex') {
+    const c = s.container;
+    const meta = c ? `<div class="agrosta-meta">
+        <div><b>${esc(c.containerNo || '—')}</b> · Cod ${esc(agrostaShipment(c))} · ${esc(isAir(c) ? 'Air' : 'Sea')}</div>
+        <div>${esc(c.client || '—')} · ${esc(c.salesCity || '—')} · ${esc(c.species || '—')}</div>
+        <div>Exporter <b>GESEX</b>${s.fruitConfirmed && s.fruit?.label ? ` · Label <b>${esc(s.fruit.label)}</b>` : ''}</div>
+      </div>` : '';
+    const pals = (c?.palletList || []).slice().sort((a, z) => String(a.n).localeCompare(String(z.n), undefined, { numeric: true }));
+    const palBlock = c ? `<div class="agrosta-block">
+        <span>4 · Pallets</span>
+        <div class="agrosta-pals">${pals.length ? pals.map(p =>
+          `<button type="button" class="agrosta-pal${s.palletN === String(p.n) ? ' on' : ''}" data-ag-pal data-n="${esc(p.n)}">${esc(p.n)}</button>`
+        ).join('') : '<div class="agrosta-empty">No pallets in Despacho.</div>'}</div>
+      </div>` : '';
+    const fruitBlock = s.palletN ? `<div class="agrosta-block">
+        <span>Measured fruit${s.fruits.length === 1 ? ' (only one)' : ''}</span>
+        <div class="agrosta-fruits">${s.fruits.map((f, i) => {
+          const on = s.fruit && s.fruit._i === i ? ' on' : '';
+          return `<button type="button" class="agrosta-fruit${on}" data-ag-fruit data-i="${i}" ${s.fruitConfirmed && !s.fruitEditing ? 'disabled' : ''}>
+            <b>${esc(f.variety || '—')}</b> · ${esc(f.label || '—')} · ${esc(f.size || '—')}
+            <small>Grower ${esc(f.growerCode || f.grower || '—')} · ${fmtBoxes(f.boxes)} bx</small>
+          </button>`;
+        }).join('') || '<div class="agrosta-empty">No fruit detail.</div>'}</div>
+        ${agrostaFruitConfirmBar(s)}
+      </div>` : '';
+    mid = `<div class="agrosta-fields">
+        <label>3 · Vessel code<input type="text" data-ag-code value="${esc(s.vesselCode)}" placeholder="A0028 / 0028"></label>
+        <button type="button" class="btn hot" data-ag-lookup>Search</button>
+      </div>${meta}${palBlock}${fruitBlock}`;
+  } else if (s.sampleType === 'competencia') {
+    mid = `<div class="agrosta-fields agrosta-fields-2">
+        <label>3 · Exporter<input type="text" data-ag-exporter value="${esc(s.exportadora)}" placeholder="Zhongxin / …"></label>
+        <label>Label<input type="text" data-ag-complabel value="${esc(s.compLabel)}" placeholder="Label"></label>
+        <label>Size<input type="text" data-ag-compcalibre value="${esc(s.compCalibre)}" placeholder="2J / 3JD"></label>
+        <label>Variety<input type="text" data-ag-compvariety value="${esc(s.compVariety)}" placeholder="Santina"></label>
+        <label>City<input type="text" data-ag-compcity value="${esc(s.compCity)}" placeholder="Guangzhou"></label>
+      </div>`;
+  }
+
+  return `<div class="agrosta-wizard-wrap">
+    <div class="agrosta-wizard" id="agrostaWizard">
+      <div class="agrosta-card-top">
+        <h3>Box setup</h3>
+        <button type="button" class="btn ghost" data-ag-reset-all>Reset</button>
+      </div>
+      <p class="agrosta-wiz-hint">Enter box → sample type → vessel / pallets → confirm. Then attach the three Durofel Excels.</p>
+      ${boxField}
+      ${typeBlock}
+      ${mid}
+      <div class="agrosta-actions">
+        <button type="button" class="btn hot" data-ag-confirm-box ${agrostaCanConfirmBox() ? '' : 'disabled'}>Confirm box</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+function agrostaSessionBanner() {
+  const s = state.agrosta.session;
+  if (!s.boxConfirmed) return '';
+  const who = s.sampleType === 'gesex'
+    ? `Box ${esc(s.boxNumber)} · Gesex · ${esc(agrostaShipment(s.container) || s.vesselCode)} · Pallet ${esc(s.palletN)} · ${esc(s.fruit?.variety || '')} / ${esc(s.fruit?.label || '')}`
+    : `Box ${esc(s.boxNumber)} · Competitor · ${esc(s.exportadora)} · ${esc(s.compLabel)} · ${esc(s.compVariety)}`;
+  const nextBtn = agrostaHasLoadedAny()
+    ? `<button type="button" class="btn hot" data-ag-next-box title="Same vessel · next box number · pick pallet again">Next box</button>`
+    : '';
+  return `<div class="agrosta-session-bar">
+    <div>${who}</div>
+    <div class="agrosta-session-acts">
+      ${nextBtn}
+      <button type="button" class="btn ghost" data-ag-reset-all>Reset</button>
+    </div>
+  </div>`;
+}
+
+function agrostaExcelCardHTML(b) {
+  const st = state.agrosta[b.id] || agrostaBatchBlank();
+  return `<div class="agrosta-card ${esc(b.cls)}" data-ag-card="${esc(b.id)}">
+    <div class="agrosta-card-top">
+      <h3>${esc(b.title)}</h3>
+      <button type="button" class="btn ghost" data-ag-reset="${esc(b.id)}">Reset</button>
+    </div>
+    ${agrostaFileDropHTML(b, st)}
+    ${agrostaStatusHTML(b.id, st)}
+    <div class="agrosta-actions">
+      <button type="button" class="btn hot" data-ag-load="${esc(b.id)}" ${agrostaCanLoad(b.id) ? '' : 'disabled'}>Load data</button>
+    </div>
+  </div>`;
+}
+
 function renderAgrosta() {
   const body = $('#agrostaBody');
   if (!body) return;
-  body.innerHTML = `<div class="agrosta-grid">${AGROSTA_BATCHES.map(b => agrostaCardHTML(b)).join('')}</div>
+  const s = state.agrosta.session;
+  if (!s?.boxConfirmed) {
+    body.innerHTML = agrostaWizardHTML() + `<div class="agrosta-foot">
+      <button type="button" class="btn hot" id="agrostaDownload">Download Firmness Master Document</button>
+      <button type="button" class="btn ghost" id="agrostaHistBtn">Download history</button>
+    </div>`;
+    return;
+  }
+  body.innerHTML = `${agrostaSessionBanner()}
+    <div class="agrosta-grid">${AGROSTA_BATCHES.map(b => agrostaExcelCardHTML(b)).join('')}</div>
     <div class="agrosta-foot">
       <button type="button" class="btn hot" id="agrostaDownload">Download Firmness Master Document</button>
       <button type="button" class="btn ghost" id="agrostaHistBtn">Download history</button>
     </div>`;
 }
 
-function agrostaCanLoad(st) {
-  if (!st?.boxNumber || !st.preview.length || !st.excelBase64) return false;
-  if (st.sampleType === 'gesex') return !!(st.fruit && st.fruitConfirmed && st.container);
-  if (st.sampleType === 'competencia') {
-    return !!(st.exportadora && st.compLabel && st.compCalibre && st.compVariety && st.compCity);
-  }
-  return false;
-}
-
-function agrostaFruitConfirmBar(b, st) {
-  if (!st.fruit) return '';
-  if (st.fruitConfirmed && !st.fruitEditing) {
-    return `<div class="agrosta-confirm ok">Fruit data accepted · Exporter GESEX · Label ${esc(st.fruit.label || '—')}
-      <button type="button" class="btn ghost" data-ag-fruit-edit="${esc(b.id)}">Edit</button>
-    </div>`;
-  }
-  if (st.fruitEditing) {
-    const f = st.fruit;
-    return `<div class="agrosta-edit">
-      <div class="agrosta-fields agrosta-fields-2">
-        <label>Variety<input type="text" data-ag-edit-variety="${esc(b.id)}" value="${esc(f.variety || '')}"></label>
-        <label>Label<input type="text" data-ag-edit-label="${esc(b.id)}" value="${esc(f.label || '')}"></label>
-        <label>Size<input type="text" data-ag-edit-size="${esc(b.id)}" value="${esc(f.size || '')}"></label>
-        <label>Grower code<input type="text" data-ag-edit-grower="${esc(b.id)}" value="${esc(f.growerCode || '')}"></label>
-      </div>
-      <div class="agrosta-confirm-acts">
-        <button type="button" class="btn hot" data-ag-fruit-accept="${esc(b.id)}">Accept</button>
-        <button type="button" class="btn ghost" data-ag-fruit-cancel="${esc(b.id)}">Cancel</button>
-      </div>
-    </div>`;
-  }
-  return `<div class="agrosta-confirm-acts">
-      <button type="button" class="btn hot" data-ag-fruit-accept="${esc(b.id)}">Accept</button>
-      <button type="button" class="btn ghost" data-ag-fruit-edit="${esc(b.id)}">Edit</button>
-    </div>`;
-}
-
-function agrostaAvgHTML(st) {
-  const avg = st.preview?.length ? agrostaDurofelAvg(st.preview) : st.lastAvg;
-  if (avg == null || avg === '') return '';
-  return `<div class="agrosta-avg-big" data-ag-avg><span>Durofel avg</span><b>${esc(avg)}</b></div>`;
-}
-
-function agrostaFileDropHTML(b, st) {
-  return `<div class="agrosta-drop${st.fileName ? ' has-file' : ''}" data-ag-drop="${esc(b.id)}">
-      <div class="agrosta-drop-title">Durofel % Excel</div>
-      <div class="agrosta-drop-hint">Drag the Excel here or choose a file</div>
-      <input type="file" accept=".xlsx,.xls,.csv" data-ag-file="${esc(b.id)}">
-      ${st.fileName ? `<small>${esc(st.fileName)} · ${st.preview.length} readings</small>` : ''}
-    </div>
-    ${st.preview.length ? `<div class="agrosta-preview">${st.preview.map(p =>
-      `<div class="${p.outOfRange ? 'oor' : ''}">${esc(p.durofel)}% · ${esc(p.class)}${p.outOfRange ? ' · out of range' : ''}</div>`
-    ).join('')}</div>` : ''}`;
-}
-
-function agrostaCardHTML(b) {
-  const st = state.agrosta[b.id] || agrostaBlank();
-  const c = st.container;
-  const typeBlock = `<div class="agrosta-block">
-      <span>Sample type</span>
-      <div class="agrosta-type">
-        <button type="button" class="agrosta-type-btn${st.sampleType === 'gesex' ? ' on' : ''}" data-ag-type="${esc(b.id)}" data-type="gesex">Gesex box</button>
-        <button type="button" class="agrosta-type-btn${st.sampleType === 'competencia' ? ' on' : ''}" data-ag-type="${esc(b.id)}" data-type="competencia">Competitor box</button>
-      </div>
-    </div>`;
-  const boxField = `<div class="agrosta-fields">
-      <label>Box number<input type="text" inputmode="numeric" data-ag-box="${esc(b.id)}" value="${esc(st.boxNumber)}" placeholder="1"></label>
-    </div>`;
-
-  let mid = '';
-  if (st.sampleType === 'gesex') {
-    const meta = c ? `<div class="agrosta-meta">
-        <div><b>${esc(c.containerNo || '—')}</b> · Cod ${esc(agrostaShipment(c))} · ${esc(isAir(c) ? 'Air' : 'Sea')}</div>
-        <div>${esc(c.client || '—')} · ${esc(c.salesCity || '—')} · ${esc(c.species || '—')}</div>
-        <div>Exporter <b>GESEX</b>${st.fruitConfirmed && st.fruit?.label ? ` · Label <b>${esc(st.fruit.label)}</b>` : ''}</div>
-        <div>${esc(c.vesselName || '')} · ETA ${esc(fmt(c.eta) || '—')} · ATA ${esc(fmt(c.ata) || '—')}</div>
-      </div>` : '';
-    const pals = (c?.palletList || []).slice().sort((a, z) => String(a.n).localeCompare(String(z.n), undefined, { numeric: true }));
-    const palBlock = c ? `<div class="agrosta-block">
-        <span>Pallets</span>
-        <div class="agrosta-pals">${pals.length ? pals.map(p =>
-          `<button type="button" class="agrosta-pal${st.palletN === String(p.n) ? ' on' : ''}" data-ag-pal="${esc(b.id)}" data-n="${esc(p.n)}">${esc(p.n)}</button>`
-        ).join('') : '<div class="agrosta-empty">No pallets in Despacho.</div>'}</div>
-      </div>` : '';
-    const fruitBlock = st.palletN ? `<div class="agrosta-block">
-        <span>Measured fruit${st.fruits.length === 1 ? ' (only one)' : ''}</span>
-        <div class="agrosta-fruits">${st.fruits.map((f, i) => {
-          const on = st.fruit && st.fruit._i === i ? ' on' : '';
-          return `<button type="button" class="agrosta-fruit${on}" data-ag-fruit="${esc(b.id)}" data-i="${i}" ${st.fruitConfirmed && !st.fruitEditing ? 'disabled' : ''}>
-            <b>${esc(f.variety || '—')}</b> · ${esc(f.label || '—')} · ${esc(f.size || '—')}
-            <small>Grower ${esc(f.growerCode || f.grower || '—')} · ${fmtBoxes(f.boxes)} bx</small>
-          </button>`;
-        }).join('') || '<div class="agrosta-empty">No fruit detail.</div>'}</div>
-        ${agrostaFruitConfirmBar(b, st)}
-      </div>` : '';
-    mid = `<div class="agrosta-fields">
-        <label>Vessel code<input type="text" data-ag-code="${esc(b.id)}" value="${esc(st.vesselCode)}" placeholder="A0028 / 0028"></label>
-        <button type="button" class="btn hot" data-ag-lookup="${esc(b.id)}">Search</button>
-      </div>${meta}${palBlock}${fruitBlock}`;
-  } else if (st.sampleType === 'competencia') {
-    mid = `<div class="agrosta-fields agrosta-fields-2">
-        <label>Exporter name<input type="text" data-ag-exporter="${esc(b.id)}" value="${esc(st.exportadora)}" placeholder="Zhongxing / …"></label>
-        <label>Label name<input type="text" data-ag-complabel="${esc(b.id)}" value="${esc(st.compLabel)}" placeholder="Label"></label>
-        <label>Size<input type="text" data-ag-compcalibre="${esc(b.id)}" value="${esc(st.compCalibre)}" placeholder="2J / 3JD"></label>
-        <label>Variety<input type="text" data-ag-compvariety="${esc(b.id)}" value="${esc(st.compVariety)}" placeholder="Santina"></label>
-        <label>City<input type="text" data-ag-compcity="${esc(b.id)}" value="${esc(st.compCity)}" placeholder="Guangzhou"></label>
-      </div>`;
-  }
-
-  const readyForFile = st.sampleType === 'gesex' ? !!(st.fruit && st.fruitConfirmed && !st.fruitEditing)
-    : st.sampleType === 'competencia';
-  const fileBlock = readyForFile ? agrostaFileDropHTML(b, st) : '';
-  const avgBlock = agrostaAvgHTML(st);
-
-  return `<div class="agrosta-card ${esc(b.cls)}" data-ag-card="${esc(b.id)}">
-    <div class="agrosta-card-top">
-      <h3>${esc(b.title)}</h3>
-      <button type="button" class="btn ghost" data-ag-reset="${esc(b.id)}">Reset</button>
-    </div>
-    ${avgBlock}
-    ${boxField}
-    ${typeBlock}
-    ${mid}
-    ${fileBlock}
-    <div class="agrosta-actions">
-      <button type="button" class="btn hot" data-ag-load="${esc(b.id)}" ${agrostaCanLoad(st) ? '' : 'disabled'}>Load data</button>
-    </div>
-  </div>`;
-}
-
-function agrostaSetType(id, type) {
-  const st = state.agrosta[id];
-  if (!st) return;
-  const card = document.querySelector(`[data-ag-card="${id}"]`);
-  st.boxNumber = String(card?.querySelector(`[data-ag-box="${id}"]`)?.value || st.boxNumber || '').trim();
-  st.sampleType = type;
-  st.container = null;
-  st.palletN = '';
-  st.fruit = null;
-  st.fruits = [];
-  st.preview = [];
-  st.excelBase64 = '';
-  st.fileName = '';
-  st.lastAvg = null;
-  st.fruitConfirmed = false;
-  st.fruitEditing = false;
+function agrostaSetType(type) {
+  const s = state.agrosta.session;
+  agrostaReadWizardFields();
+  s.sampleType = type;
+  s.container = null;
+  s.palletN = '';
+  s.fruit = null;
+  s.fruits = [];
+  s.fruitConfirmed = false;
+  s.fruitEditing = false;
+  s.boxConfirmed = false;
   if (type === 'gesex') {
-    st.exportadora = 'GESEX';
-    st.compLabel = '';
-    st.compCalibre = '';
-    st.compVariety = '';
-    st.compCity = '';
+    s.exportadora = 'GESEX';
+    s.compLabel = '';
+    s.compCalibre = '';
+    s.compVariety = '';
+    s.compCity = '';
   } else {
-    st.vesselCode = '';
-    st.exportadora = st.exportadora === 'GESEX' || st.exportadora === 'Gesex' ? '' : st.exportadora;
+    s.vesselCode = '';
+    s.exportadora = s.exportadora === 'GESEX' || s.exportadora === 'Gesex' ? '' : s.exportadora;
   }
   renderAgrosta();
 }
 
-function agrostaLookup(id) {
-  const st = state.agrosta[id];
-  if (!st) return;
-  const card = document.querySelector(`[data-ag-card="${id}"]`);
-  const boxEl = card?.querySelector(`[data-ag-box="${id}"]`);
-  const codeEl = card?.querySelector(`[data-ag-code="${id}"]`);
-  st.boxNumber = String(boxEl?.value || '').trim();
-  st.vesselCode = String(codeEl?.value || '').trim();
-  st.palletN = '';
-  st.fruit = null;
-  st.fruits = [];
-  st.fruitConfirmed = false;
-  st.fruitEditing = false;
-  st.preview = [];
-  st.excelBase64 = '';
-  st.fileName = '';
-  st.lastAvg = null;
-  st.exportadora = 'GESEX';
-  if (!st.boxNumber) { toast('Enter the box number.', true); return; }
-  if (!st.vesselCode) { toast('Enter the vessel code.', true); return; }
-  const c = byVessel(st.vesselCode);
-  if (!c) { toast(`No container with code ${st.vesselCode}.`, true); st.container = null; renderAgrosta(); return; }
-  st.container = c;
+function agrostaLookup() {
+  const s = state.agrosta.session;
+  agrostaReadWizardFields();
+  s.palletN = '';
+  s.fruit = null;
+  s.fruits = [];
+  s.fruitConfirmed = false;
+  s.fruitEditing = false;
+  s.exportadora = 'GESEX';
+  if (!s.boxNumber) { toast('Enter the box number.', true); return; }
+  if (!s.vesselCode) { toast('Enter the vessel code.', true); return; }
+  const c = byVessel(s.vesselCode);
+  if (!c) { toast(`No container with code ${s.vesselCode}.`, true); s.container = null; renderAgrosta(); return; }
+  s.container = c;
   toast(`${c.containerNo || c.vesselCode} · ${(c.palletList || []).length} pallets`);
   renderAgrosta();
 }
 
-function agrostaSyncCompFields(id) {
-  const st = state.agrosta[id];
-  if (!st || st.sampleType !== 'competencia') return;
-  const card = document.querySelector(`[data-ag-card="${id}"]`);
-  st.boxNumber = String(card?.querySelector(`[data-ag-box="${id}"]`)?.value || st.boxNumber || '').trim();
-  st.exportadora = String(card?.querySelector(`[data-ag-exporter="${id}"]`)?.value || '').trim();
-  st.compLabel = String(card?.querySelector(`[data-ag-complabel="${id}"]`)?.value || '').trim();
-  st.compCalibre = String(card?.querySelector(`[data-ag-compcalibre="${id}"]`)?.value || '').trim();
-  st.compVariety = String(card?.querySelector(`[data-ag-compvariety="${id}"]`)?.value || '').trim();
-  st.compCity = String(card?.querySelector(`[data-ag-compcity="${id}"]`)?.value || '').trim();
-}
-
-function agrostaSelectPallet(id, n) {
-  const st = state.agrosta[id];
-  if (!st?.container) return;
-  st.palletN = String(n);
-  const p = (st.container.palletList || []).find(x => String(x.n) === String(n));
-  st.fruits = agrostaFruitOptions(p).map((f, i) => ({ ...f, _i: i }));
-  st.fruit = st.fruits.length === 1 ? st.fruits[0] : null;
-  st.fruitConfirmed = false;
-  st.fruitEditing = false;
-  st.preview = [];
-  st.excelBase64 = '';
-  st.fileName = '';
-  st.lastAvg = null;
+function agrostaSelectPallet(n) {
+  const s = state.agrosta.session;
+  if (!s?.container) return;
+  s.palletN = String(n);
+  const p = (s.container.palletList || []).find(x => String(x.n) === String(n));
+  s.fruits = agrostaFruitOptions(p).map((f, i) => ({ ...f, _i: i }));
+  s.fruit = s.fruits.length === 1 ? s.fruits[0] : null;
+  s.fruitConfirmed = false;
+  s.fruitEditing = false;
   renderAgrosta();
-  if (st.fruits.length === 1) toast('Only one fruit on this pallet — Accept or Edit.');
+  if (s.fruits.length === 1) toast('Only one fruit on this pallet — Accept or Edit.');
 }
 
-function agrostaAcceptFruit(id) {
-  const st = state.agrosta[id];
-  if (!st?.fruit) { toast('Select the measured fruit first.', true); return; }
-  if (st.fruitEditing) {
-    const card = document.querySelector(`[data-ag-card="${id}"]`);
-    st.fruit = {
-      ...st.fruit,
-      variety: String(card?.querySelector(`[data-ag-edit-variety="${id}"]`)?.value || '').trim(),
-      label: String(card?.querySelector(`[data-ag-edit-label="${id}"]`)?.value || '').trim(),
-      size: String(card?.querySelector(`[data-ag-edit-size="${id}"]`)?.value || '').trim(),
-      growerCode: String(card?.querySelector(`[data-ag-edit-grower="${id}"]`)?.value || '').trim(),
+function agrostaAcceptFruit() {
+  const s = state.agrosta.session;
+  if (!s?.fruit) { toast('Select the measured fruit first.', true); return; }
+  if (s.fruitEditing) {
+    const root = $('#agrostaWizard');
+    s.fruit = {
+      ...s.fruit,
+      variety: String(root?.querySelector('[data-ag-edit-variety]')?.value || '').trim(),
+      label: String(root?.querySelector('[data-ag-edit-label]')?.value || '').trim(),
+      size: String(root?.querySelector('[data-ag-edit-size]')?.value || '').trim(),
+      growerCode: String(root?.querySelector('[data-ag-edit-grower]')?.value || '').trim(),
     };
   }
-  st.fruitConfirmed = true;
-  st.fruitEditing = false;
-  st.exportadora = 'GESEX';
-  toast('Fruit accepted — attach the Durofel Excel');
+  s.fruitConfirmed = true;
+  s.fruitEditing = false;
+  s.exportadora = 'GESEX';
+  toast('Fruit accepted');
   renderAgrosta();
 }
 
-function agrostaEditFruit(id) {
-  const st = state.agrosta[id];
-  if (!st?.fruit) { toast('Select the measured fruit first.', true); return; }
-  st.fruitEditing = true;
-  st.fruitConfirmed = false;
-  st.preview = [];
-  st.excelBase64 = '';
-  st.fileName = '';
-  st.lastAvg = null;
+function agrostaEditFruit() {
+  const s = state.agrosta.session;
+  if (!s?.fruit) { toast('Select the measured fruit first.', true); return; }
+  s.fruitEditing = true;
+  s.fruitConfirmed = false;
   renderAgrosta();
 }
 
-function agrostaCancelFruitEdit(id) {
-  const st = state.agrosta[id];
-  if (!st) return;
-  st.fruitEditing = false;
+function agrostaCancelFruitEdit() {
+  const s = state.agrosta.session;
+  if (!s) return;
+  s.fruitEditing = false;
+  renderAgrosta();
+}
+
+function agrostaConfirmBox() {
+  agrostaReadWizardFields();
+  if (!agrostaCanConfirmBox()) {
+    toast('Complete box number, sample type, vessel/pallets (or competitor fields) and accept fruit.', true);
+    return;
+  }
+  state.agrosta.session.boxConfirmed = true;
+  toast('Box confirmed — attach Random, Sensitive and Soft Excels');
   renderAgrosta();
 }
 
 async function agrostaOnFile(id, file) {
+  const s = state.agrosta.session;
   const st = state.agrosta[id];
   const batch = AGROSTA_BATCHES.find(b => b.id === id)?.batch || '';
-  if (!file) return;
-  agrostaSyncCompFields(id);
-  if (st.sampleType === 'gesex' && !(st.fruit && st.fruitConfirmed)) {
-    toast('Accept the measured fruit first.', true);
-    return;
-  }
-  if (st.sampleType === 'competencia' && !(st.exportadora && st.compLabel && st.compCalibre && st.compVariety && st.compCity)) {
-    toast('Fill exporter, label, size, variety and city.', true);
-    return;
-  }
+  if (!file || !st) return;
+  if (!s?.boxConfirmed) { toast('Confirm the box first.', true); return; }
+  if (st.loadedOk) { toast('Already loaded. Press Reset on this panel to replace.', true); return; }
   if (!/\.(xlsx|xls|csv)$/i.test(file.name || '')) {
     toast('Use an .xlsx / .xls / .csv file.', true);
     return;
@@ -10559,6 +12866,7 @@ async function agrostaOnFile(id, file) {
     }
     st.excelBase64 = btoa(b64);
     st.fileName = file.name;
+    st.loadedOk = false;
     const r = await fetch('/api/firmness/parse?batch=' + encodeURIComponent(batch), {
       method: 'POST',
       headers: { 'Content-Type': 'application/octet-stream', 'X-Batch': batch },
@@ -10581,42 +12889,40 @@ async function agrostaOnFile(id, file) {
 }
 
 async function agrostaLoad(id) {
+  const s = state.agrosta.session;
   const st = state.agrosta[id];
   const def = AGROSTA_BATCHES.find(b => b.id === id);
-  agrostaSyncCompFields(id);
-  if (!agrostaCanLoad(st)) {
-    toast(st.sampleType === 'competencia'
-      ? 'Complete box, exporter, label, size, variety, city and Excel.'
-      : 'Complete box, vessel, pallet, fruit and Excel.', true);
+  if (!agrostaCanLoad(id)) {
+    toast(st?.loadedOk ? 'Already loaded. Reset this panel to load again.' : 'Attach a Durofel Excel first.', true);
     return;
   }
   const avg = agrostaDurofelAvg(st.preview);
   if (avg != null) st.lastAvg = avg;
-  const body = st.sampleType === 'competencia'
+  const body = s.sampleType === 'competencia'
     ? {
       batch: def.batch,
-      boxNumber: st.boxNumber,
+      boxNumber: s.boxNumber,
       shipmentNumber: '',
-      ciudad: st.compCity,
+      ciudad: s.compCity,
       growerCode: '',
-      calibre: st.compCalibre,
-      label: st.compLabel,
-      variedad: st.compVariety,
-      exportadora: String(st.exportadora || '').toUpperCase(),
+      calibre: s.compCalibre,
+      label: s.compLabel,
+      variedad: s.compVariety,
+      exportadora: String(s.exportadora || '').toUpperCase(),
       fecha: agrostaFmtFecha(todayISO()),
       excelBase64: st.excelBase64,
     }
     : {
       batch: def.batch,
-      boxNumber: st.boxNumber,
-      shipmentNumber: agrostaShipment(st.container),
-      vesselCode: st.container.vesselCode,
-      transport: isAir(st.container) ? 'A' : 'M',
-      ciudad: st.container.salesCity || '',
-      growerCode: agrostaGrowerCode(st.fruit.growerCode || st.fruit.grower),
-      calibre: st.fruit.size || '',
-      label: st.fruit.label || '',
-      variedad: st.fruit.variety || '',
+      boxNumber: s.boxNumber,
+      shipmentNumber: agrostaShipment(s.container),
+      vesselCode: s.container.vesselCode,
+      transport: isAir(s.container) ? 'A' : 'M',
+      ciudad: s.container.salesCity || '',
+      growerCode: agrostaGrowerCode(s.fruit.growerCode || s.fruit.grower),
+      calibre: s.fruit.size || '',
+      label: s.fruit.label || '',
+      variedad: s.fruit.variety || '',
       exportadora: 'GESEX',
       fecha: agrostaFmtFecha(todayISO()),
       excelBase64: st.excelBase64,
@@ -10628,10 +12934,8 @@ async function agrostaLoad(id) {
       body: JSON.stringify(body),
     });
     const oor = r.outOfRangeInBatch || 0;
+    st.loadedOk = true;
     toast(`Loaded +${r.added}${oor ? ` · ${oor} out of range (red)` : ''}`);
-    st.preview = [];
-    st.excelBase64 = '';
-    st.fileName = '';
     renderAgrosta();
   } catch (e) {
     toast(e.message || 'Could not load data.', true);
@@ -10712,32 +13016,26 @@ async function agrostaDownloadHistory(id) {
 
 document.addEventListener('click', e => {
   const typ = e.target.closest('[data-ag-type]');
-  if (typ) { agrostaSetType(typ.dataset.agType, typ.dataset.type); return; }
-  const lookup = e.target.closest('[data-ag-lookup]');
-  if (lookup) { agrostaLookup(lookup.dataset.agLookup); return; }
+  if (typ) { agrostaSetType(typ.dataset.agType || typ.getAttribute('data-ag-type')); return; }
+  if (e.target.closest('[data-ag-lookup]')) { agrostaLookup(); return; }
   const pal = e.target.closest('[data-ag-pal]');
-  if (pal) { agrostaSelectPallet(pal.dataset.agPal, pal.dataset.n); return; }
+  if (pal) { agrostaSelectPallet(pal.dataset.n); return; }
   const fruit = e.target.closest('[data-ag-fruit]');
   if (fruit && !fruit.disabled) {
-    const id = fruit.dataset.agFruit;
-    const st = state.agrosta[id];
-    if (!st) return;
+    const s = state.agrosta.session;
     const i = Number(fruit.dataset.i);
-    st.fruit = st.fruits[i] || null;
-    st.fruitConfirmed = false;
-    st.fruitEditing = false;
-    st.preview = [];
-    st.excelBase64 = '';
-    st.fileName = '';
+    s.fruit = s.fruits[i] || null;
+    s.fruitConfirmed = false;
+    s.fruitEditing = false;
     renderAgrosta();
     return;
   }
-  const accept = e.target.closest('[data-ag-fruit-accept]');
-  if (accept) { agrostaAcceptFruit(accept.dataset.agFruitAccept); return; }
-  const edit = e.target.closest('[data-ag-fruit-edit]');
-  if (edit) { agrostaEditFruit(edit.dataset.agFruitEdit); return; }
-  const cancel = e.target.closest('[data-ag-fruit-cancel]');
-  if (cancel) { agrostaCancelFruitEdit(cancel.dataset.agFruitCancel); return; }
+  if (e.target.closest('[data-ag-fruit-accept]')) { agrostaAcceptFruit(); return; }
+  if (e.target.closest('[data-ag-fruit-edit]')) { agrostaEditFruit(); return; }
+  if (e.target.closest('[data-ag-fruit-cancel]')) { agrostaCancelFruitEdit(); return; }
+  if (e.target.closest('[data-ag-confirm-box]')) { agrostaConfirmBox(); return; }
+  if (e.target.closest('[data-ag-next-box]')) { agrostaNextBox(); return; }
+  if (e.target.closest('[data-ag-reset-all]')) { agrostaResetAll(); return; }
   const reset = e.target.closest('[data-ag-reset]');
   if (reset) { agrostaResetCard(reset.dataset.agReset); return; }
   const load = e.target.closest('[data-ag-load]');
@@ -10779,33 +13077,39 @@ document.addEventListener('drop', e => {
   if (file) agrostaOnFile(drop.dataset.agDrop, file);
 }, true);
 document.addEventListener('input', e => {
-  const exp = e.target.closest('[data-ag-exporter], [data-ag-complabel], [data-ag-compcalibre], [data-ag-compvariety], [data-ag-compcity], [data-ag-box]');
-  if (!exp) return;
-  const id = exp.dataset.agExporter || exp.dataset.agComplabel || exp.dataset.agCompcalibre
-    || exp.dataset.agCompvariety || exp.dataset.agCompcity || exp.dataset.agBox;
-  const st = state.agrosta[id];
-  if (!st) return;
-  if (exp.dataset.agBox != null) st.boxNumber = exp.value.trim();
-  if (exp.dataset.agExporter != null) st.exportadora = exp.value.trim();
-  if (exp.dataset.agComplabel != null) st.compLabel = exp.value.trim();
-  if (exp.dataset.agCompcalibre != null) st.compCalibre = exp.value.trim();
-  if (exp.dataset.agCompvariety != null) st.compVariety = exp.value.trim();
-  if (exp.dataset.agCompcity != null) st.compCity = exp.value.trim();
-  const btn = document.querySelector(`[data-ag-card="${id}"] [data-ag-load]`);
-  if (btn) btn.disabled = !agrostaCanLoad(st);
+  if (!e.target.closest('#agrostaWizard')) return;
+  agrostaReadWizardFields();
+  const btn = document.querySelector('[data-ag-confirm-box]');
+  if (btn) btn.disabled = !agrostaCanConfirmBox();
 });
 document.addEventListener('keydown', e => {
   if (e.key !== 'Enter') return;
   const box = e.target.closest('[data-ag-code]');
   if (!box) return;
   e.preventDefault();
-  const id = box.dataset.agCode;
-  if (id) agrostaLookup(id);
+  agrostaLookup();
 });
+
 
 // current week number at the top, in Chinese (ISO week)
 // Kuai Tracking version: +1 with every change (shown in Settings)
-const APP_VERSION = 'V221';
+const APP_VERSION = 'V274';
+
+// V249 · Keep panel / window scroll when UI re-renders after a click
+renderContainers = kuaiWrapRender(renderContainers);
+renderDaily = kuaiWrapRender(renderDaily);
+renderTotal = kuaiWrapRender(renderTotal);
+renderRail = kuaiWrapRender(renderRail);
+renderProgram = kuaiWrapRender(renderProgram);
+renderVolumes = kuaiWrapRender(renderVolumes);
+renderAdj = kuaiWrapRender(renderAdj);
+renderComparativa = kuaiWrapRender(renderComparativa);
+renderBenchmarking = kuaiWrapRender(renderBenchmarking);
+renderAgrosta = kuaiWrapRender(renderAgrosta);
+renderPallets = kuaiWrapRender(renderPallets);
+renderMarketPrices = kuaiWrapRender(renderMarketPrices);
+document.addEventListener('click', kuaiArmScrollGuard, true);
+document.addEventListener('change', kuaiArmScrollGuard, true);
 
 // ---------- Settings: delete one container (password) or all data ----------
 const shipSig = x => {
@@ -10927,47 +13231,50 @@ document.addEventListener('click', async e => {
 })();
 
 // ---------- Pallet Finder ----------
-/** Compact "NAME · Nbx" list from a { name: boxes } map. */
-const pfDimLine = (map, sortSize = false) => {
+/** Names only from a { name: boxes } map (no box counts — those go on the grower title). */
+const pfDimNames = (map, sortSize = false) => {
   const e = Object.entries(map || {}).filter(([, n]) => n > 0);
   if (!e.length) return '';
   e.sort((a, b) => sortSize ? bySize(a[0], b[0]) : b[1] - a[1] || String(a[0]).localeCompare(String(b[0])));
-  return e.map(([name, n]) => `${esc(name)} · ${fmtBoxes(n)}`).join(' · ');
+  return e.map(([name]) => esc(name)).join(' · ');
 };
-/** Grower block for Pallet Finder: 1 grower = name; multi = each grower with size/variety/label/pack. */
+/** One column of Size / Variety / Label / Packing lines (no box counts). */
+const pfGrowerDims = g => {
+  const lines = [
+    pfDimNames(g?.size, true) && `Size: ${pfDimNames(g.size, true)}`,
+    pfDimNames(g?.variety) && `Variety: ${pfDimNames(g.variety)}`,
+    pfDimNames(g?.label) && `Label: ${pfDimNames(g.label)}`,
+    pfDimNames(g?.packType) && `Packing: ${pfDimNames(g.packType)}`,
+  ].filter(Boolean);
+  return lines.length ? `<div class="pf-dims">${lines.map(t => `<div>${t}</div>`).join('')}</div>` : '';
+};
+/** Grower block for Pallet Finder: title with "N boxes"; sub-items in a column without repeating boxes. */
 function pfGrowerHTML(p) {
   const byG = p.byGrower && typeof p.byGrower === 'object' ? p.byGrower : null;
   const fromBy = Object.entries((p.by || {}).grower || {}).sort((a, b) => b[1] - a[1] || String(a[0]).localeCompare(String(b[0])));
   if (byG && Object.keys(byG).length) {
     const rows = Object.entries(byG).sort((a, b) => (b[1].boxes || 0) - (a[1].boxes || 0) || String(a[0]).localeCompare(String(b[0])));
-    if (rows.length === 1) {
-      const [name, g] = rows[0];
-      return `<span>Grower</span><b>${esc(name)}${g.boxes ? ` · ${fmtBoxes(g.boxes)}` : ''}</b>`;
-    }
-    const detail = rows.map(([name, g]) => {
-      const bits = [
-        pfDimLine(g.size, true) && `Size: ${pfDimLine(g.size, true)}`,
-        pfDimLine(g.variety) && `Variety: ${pfDimLine(g.variety)}`,
-        pfDimLine(g.label) && `Label: ${pfDimLine(g.label)}`,
-        pfDimLine(g.packType) && `Packing: ${pfDimLine(g.packType)}`,
-      ].filter(Boolean);
-      return `<div class="pf-grower"><b>${esc(name)}</b> · ${fmtBoxes(g.boxes || 0)}${bits.length ? `<small>${bits.join(' · ')}</small>` : ''}</div>`;
-    }).join('');
+    const detail = rows.map(([name, g]) =>
+      `<div class="pf-grower"><div class="pf-grower-h"><b>${esc(name)}</b> · ${fmtBoxes(g.boxes || 0)} boxes</div>${pfGrowerDims(g)}</div>`
+    ).join('');
+    if (rows.length === 1) return `<span>Grower</span><b class="pf-growers">${detail}</b>`;
     return `<span>Growers</span><b class="pf-growers">${rows.length} growers · ${fmtBoxes(p.boxes || 0)} boxes${detail}</b>`;
   }
   if (!fromBy.length) return `<span>Grower</span><b class="pf-no">No grower in Despacho</b>`;
   if (fromBy.length === 1) {
-    return `<span>Grower</span><b>${esc(fromBy[0][0])} · ${fmtBoxes(fromBy[0][1])}</b>`;
+    return `<span>Grower</span><b>${esc(fromBy[0][0])} · ${fmtBoxes(fromBy[0][1])} boxes</b>`;
   }
-  // Multi growers without byGrower yet: list growers + shared pallet mix
-  const mix = [
-    pfDimLine((p.by || {}).size, true) && `Size: ${pfDimLine((p.by || {}).size, true)}`,
-    pfDimLine((p.by || {}).variety) && `Variety: ${pfDimLine((p.by || {}).variety)}`,
-    pfDimLine((p.by || {}).label) && `Label: ${pfDimLine((p.by || {}).label)}`,
-    pfDimLine((p.by || {}).packType) && `Packing: ${pfDimLine((p.by || {}).packType)}`,
-  ].filter(Boolean).join(' · ');
-  const list = fromBy.map(([name, n]) => `<div class="pf-grower"><b>${esc(name)}</b> · ${fmtBoxes(n)}</div>`).join('');
-  return `<span>Growers</span><b class="pf-growers">${fromBy.length} growers · ${fmtBoxes(p.boxes || 0)} boxes${list}${mix ? `<small class="pf-mix">Pallet mix (not split by grower yet): ${mix}</small>` : ''}</b>`;
+  // Multi growers without byGrower yet: list growers + shared pallet mix (column, no box counts on dims)
+  const mix = pfGrowerDims({
+    size: (p.by || {}).size,
+    variety: (p.by || {}).variety,
+    label: (p.by || {}).label,
+    packType: (p.by || {}).packType,
+  });
+  const list = fromBy.map(([name, n]) =>
+    `<div class="pf-grower"><div class="pf-grower-h"><b>${esc(name)}</b> · ${fmtBoxes(n)} boxes</div></div>`
+  ).join('');
+  return `<span>Growers</span><b class="pf-growers">${fromBy.length} growers · ${fmtBoxes(p.boxes || 0)} boxes${list}${mix ? `<small class="pf-mix">Pallet mix (not split by grower yet)</small>${mix}` : ''}</b>`;
 }
 function renderPallets() {
   const q = U($('#pfInput').value).replace(/\s+/g, '');
