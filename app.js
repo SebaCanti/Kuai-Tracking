@@ -418,7 +418,7 @@ function openFilter(th, table, key, title, items, getter) {
     <input class="fp-search" type="search" placeholder="Search values…">
     <label class="fp-all"><input type="checkbox" data-act="all"> <span>Select all</span></label>
     <div class="fp-list">${values.map(v => `<label class="fp-item"><input type="checkbox" value="${esc(v)}" ${!cur || cur.has(v) ? 'checked' : ''}> <span>${esc(v)}</span><i>${counts.get(v)}</i></label>`).join('')}</div>
-    <div class="fp-foot"><button data-act="clear" class="btn ghost">Clear filter</button><button data-act="ok" class="btn hot">OK</button></div>`;
+    <div class="fp-foot">${table === 'c' && key === 'openingPrices' ? '<button data-act="askprices" class="btn hot" type="button">Ask Prices</button>' : ''}<button data-act="clear" class="btn ghost">Clear filter</button><button data-act="ok" class="btn hot">OK</button></div>`;
   document.body.appendChild(fpop);
   const r = th.getBoundingClientRect();
   fpop.style.top = Math.min(r.bottom + 4, innerHeight - fpop.offsetHeight - 8) + 'px';
@@ -448,6 +448,7 @@ function openFilter(th, table, key, title, items, getter) {
   });
   fpop.addEventListener('click', e => {
     const act = e.target.closest('[data-act]')?.dataset.act;
+    if (act === 'askprices') { e.preventDefault(); e.stopPropagation(); copyAskPricesMessages(); return; }
     if (act === 'ok') apply();
     if (act === 'close' || act === 'ok') closeFilter();
     if (act === 'clear') { filters[key] = null; closeFilter(); table === 'c' ? renderContainers() : table === 't' ? renderTotal() : renderDaily(); }
@@ -540,6 +541,56 @@ function renderContainers() {
 
 // Fruit Color or LOF / LOF - SUBCLIENT (same China office for Tracking styling)
 const isFruitColor = c => /fruit\s*colou?r/i.test(c.client || '') || /^LOF\b/i.test(String(c.client || '').trim());
+/** Tint text for Opening Prices cell: opens today → ASK OPENING; earlier + still selling → ASK FOLLOW UP. */
+function pricesAskDue(c) {
+  const today = todayISO(), noToday = !pricesFor(c, today);
+  if (noToday && c.salesStart === today) return 'ASK OPENING PRICES';
+  if (noToday && isISO(c.salesStart) && c.salesStart < today && !c.salesEnd) return 'ASK FOLLOW UP PRICES';
+  return '';
+}
+/** Visible Tracking rows that need prices asked (same set as the blinking cells). */
+function containersNeedingAskPrices() {
+  const terms = state.q.toUpperCase().split(/\s+/).filter(Boolean);
+  const chipFn = (CHIPS.find(x => x[0] === state.chip) || [])[2] || (() => true);
+  return state.containers
+    .map(c => ({ c, s: stateOf(c) }))
+    .filter(x => (!state.species || speciesOf(x.c) === state.species)
+      && (!terms.length || matches(x.c, terms))
+      && (!state.ssDay || x.c.salesStart === state.ssDay)
+      && passes(state.cf, k => cVal(x.c, x.s, k))
+      && chipFn(x.s)
+      && pricesAskDue(x.c))
+    .map(x => x.c);
+}
+/** Clipboard text: one Hello… message per client, all their CONTAINER/AWB needing prices. */
+function askPricesClipboardText(list) {
+  const byClient = new Map();
+  for (const c of list) {
+    const client = String(c.client || '').trim() || 'Client';
+    const id = String(c.containerNo || '').trim() || (c.vesselCode ? `Cod ${c.vesselCode}` : '');
+    if (!id) continue;
+    if (!byClient.has(client)) byClient.set(client, []);
+    const arr = byClient.get(client);
+    if (!arr.includes(id)) arr.push(id);
+  }
+  return [...byClient.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0], undefined, { sensitivity: 'base' }))
+    .map(([client, ids]) => {
+      ids.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+      return `Hello ${client} team, please let us know your prices and movements of today for: ${ids.join(', ')}.`;
+    })
+    .join('\n\n');
+}
+async function copyAskPricesMessages() {
+  const list = containersNeedingAskPrices();
+  if (!list.length) { toast('No rows with ASK OPENING PRICES or ASK FOLLOW UP PRICES.', true); return; }
+  const text = askPricesClipboardText(list);
+  if (!text) { toast('No CONTAINER / AWB to include.', true); return; }
+  const clients = new Set(list.map(c => String(c.client || '').trim() || 'Client')).size;
+  const ok = await copyText(text);
+  if (ok) toast(`Ask Prices copied · ${clients} client${clients === 1 ? '' : 's'} · ${list.length} cargo${list.length === 1 ? '' : 's'}.`);
+  else toast('Could not copy to clipboard.', true);
+}
 const normQcReq = raw => {
   const s = String(raw ?? '').trim();
   if (/^yes$/i.test(s)) return 'Yes';
@@ -551,9 +602,7 @@ function cellHTML(c, s, col, terms) {
   if (col.k === 'etaDiff') { const d = etaDiff(c); return `<td data-k="etaDiff" class="${d === null ? '' : d > 0 ? 'late' : d < 0 ? 'early' : 'ontime'}">${esc(etaDiffText(c))}</td>`; }
   if (col.k === 'openingPrices') {
     const first = firstPrices(c);
-    const today = todayISO(), noToday = !pricesFor(c, today);
-    // reminders: opens today -> ask opening prices; opened before and still selling (no Sales End) -> ask follow up prices
-    const due = noToday && c.salesStart === today ? 'ASK OPENING PRICES' : noToday && isISO(c.salesStart) && c.salesStart < today && !c.salesEnd ? 'ASK FOLLOW UP PRICES' : '';
+    const due = pricesAskDue(c);
     const txt = first ? first.text : '';   // prices stay saved by date; the cell does not show the date
     if (due) return `<td class="ed opdue" data-k="openingPrices" title="${esc(due + (txt ? ' · last prices: ' + txt : ''))}"><b>${due}</b>${txt ? ` <small>${esc(txt)}</small>` : ''}</td>`;
     return `<td class="ed ${txt ? '' : 'empty'}" data-k="openingPrices" title="${esc(txt)}">${highlight(txt, terms)}</td>`;
@@ -1788,7 +1837,8 @@ function editOpeningPrices(td, c, day, restoreOpts = null) {
     <div class="op-list">${specs.map(line).join('') || '<div class="dnote">No box detail for this container: add the fruit with (+).</div>'}</div>
     ${addCols}
     <div class="op-totals" id="opTotals"></div>
-    <div class="op-foot"><button type="button" class="btn ghost" data-a="cancel">Cancel</button><button type="button" class="btn hot" data-a="save">Save</button></div>`;
+    <div class="op-foot"><button type="button" class="btn ghost" data-a="cancel">Cancel</button><button type="button" class="btn hot" data-a="save">Save</button></div>
+    <div class="op-alert" id="opAlert" hidden></div>`;
   document.body.appendChild(box);
   const place = () => { const rc = td.getBoundingClientRect(); box.style.top = Math.max(8, Math.min(rc.bottom + 4, innerHeight - box.offsetHeight - 8)) + 'px'; box.style.left = Math.max(8, Math.min(rc.left, innerWidth - box.offsetWidth - 8)) + 'px'; };
   place();
@@ -1879,6 +1929,29 @@ function editOpeningPrices(td, c, day, restoreOpts = null) {
     return [...by.values()];
   };
   const list = () => readRows().filter(p => String(p.price || '').trim());
+  /** Rows with a price but no Boxes sold (> 0) — cannot Save / Cancel / leave. */
+  const pricesMissingBoxes = () => list().filter(p => !(Number(p.boxes) > 0));
+  const hideOpAlert = () => {
+    const el = box.querySelector('#opAlert');
+    if (el) { el.hidden = true; el.innerHTML = ''; }
+  };
+  const showOpAlert = (msg) => {
+    const el = box.querySelector('#opAlert');
+    if (!el) return;
+    el.hidden = false;
+    el.innerHTML = `<div class="op-alert-card" role="alert">
+      <b>Alert</b>
+      <p>${esc(msg)}</p>
+      <button type="button" class="btn hot" data-a="opalertdismiss">OK</button>
+    </div>`;
+  };
+  const assertPricesHaveBoxes = () => {
+    const miss = pricesMissingBoxes();
+    if (!miss.length) { hideOpAlert(); return true; }
+    const names = miss.map(p => [p.variety, p.label, p.size, p.price ? `¥${p.price}` : ''].filter(Boolean).join(' '));
+    showOpAlert(`Every price must have Boxes sold.\nMissing on ${miss.length} row${miss.length === 1 ? '' : 's'}:\n${names.slice(0, 8).join('\n')}${names.length > 8 ? `\n… +${names.length - 8} more` : ''}\n\nFill Boxes sold, or clear the price, before Save or Cancel.`);
+    return false;
+  };
   const paintTotals = () => {
     const rows = readRows();
     const daySum = rows.reduce((a, p) => a + (String(p.price || '').trim() && p.boxes != null && !Number.isNaN(p.boxes) ? p.boxes : 0), 0);
@@ -1891,7 +1964,10 @@ function editOpeningPrices(td, c, day, restoreOpts = null) {
     if (e.target.classList.contains('op-bx')) {
       e.target.classList.toggle('has', !!String(e.target.value || '').trim());
     }
-    if (e.target.classList.contains('op-bx') || e.target.classList.contains('op-pr')) paintTotals();
+    if (e.target.classList.contains('op-bx') || e.target.classList.contains('op-pr')) {
+      paintTotals();
+      if (!box.querySelector('#opAlert')?.hidden && pricesMissingBoxes().length === 0) hideOpAlert();
+    }
   });
   box.querySelector('.op-list')?.addEventListener('change', e => {
     if (!e.target.classList.contains('op-bx')) return;
@@ -1942,14 +2018,40 @@ function editOpeningPrices(td, c, day, restoreOpts = null) {
     const unmatched = data.unmatched || [];
     const ambiguous = data.ambiguous || [];
     const warnings = data.warnings || [];
+    const missPack = [...unmatched, ...ambiguous.map(a => a.entry)]
+      .filter(e => e && (!e.packing || e.packing === '—' || e.needsPacking));
+    const packOpts = [...new Set(knownOpRows().map(r => String(r.packType || '').trim()).filter(Boolean))]
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
     const mRows = matched.map((m, i) => previewRow(m.entry, '→ fill', 'ok', 'matched', i)).join('');
     const uRows = unmatched.map((e, i) => previewRow(e, 'no row · click to fix', 'bad', 'unmatched', i)).join('');
     const aRows = ambiguous.map((a, i) => previewRow(a.entry, `${a.rows.length} rows`, 'warn', 'ambiguous', i)).join('');
     el.innerHTML = `<div class="dnote">${matched.length} matched · ${unmatched.length} not in this container · ${ambiguous.length} ambiguous</div>
       ${warnings.length ? `<div class="dnote">${warnings.map(w => esc(w)).join(' · ')}</div>` : ''}
+      ${missPack.length && packOpts.length ? `<div class="dnote op-shot-packask"><b>Packing missing</b> on ${missPack.length} line(s). Pick one to apply to all lines without packing:
+        <select class="op-shot-packsel">${packOpts.map(p => `<option value="${esc(p)}">${esc(p)}</option>`).join('')}</select>
+        <button type="button" class="btn hot" data-a="shotpackapply">Apply packing</button></div>` : ''}
       <table class="op-shot-t"><thead><tr><th>Label</th><th>Variety</th><th>Packing</th><th>Size</th><th>Price</th><th></th></tr></thead>
       <tbody>${mRows}${uRows}${aRows || ''}</tbody></table>
       ${unmatched.length || ambiguous.length ? `<p class="dnote"><b>Review needed:</b> click <b>Label / Variety / Packing / Size</b> on a <b>no row</b> line to change it to a value that exists in this container, then Fill matched prices.</p>` : ''}`;
+  };
+  const applyShotPackingToMissing = async (packType) => {
+    const val = String(packType || '').trim();
+    if (!val) { toast('Pick a packing type.', true); return; }
+    const entries = allShotEntries();
+    let n = 0;
+    for (const e of entries) {
+      if (e.packing && e.packing !== '—' && !e.needsPacking) continue;
+      e.packing = val;
+      e.packRaw = val;
+      e.packTypeHints = [val];
+      e.needsPacking = false;
+      n++;
+    }
+    if (!n) { toast('No lines need packing.'); return; }
+    try {
+      await rematchShotEntries(entries);
+      toast(`Packing applied to ${n} line${n === 1 ? '' : 's'}.`);
+    } catch (err) { toast(err.message || 'Rematch failed', true); }
   };
   const rematchShotEntries = async (entries) => {
     const data = await api('/api/ocr-prices', {
@@ -2093,6 +2195,7 @@ function editOpeningPrices(td, c, day, restoreOpts = null) {
     return n;
   };
   const persistDay = async () => {
+    if (!assertPricesHaveBoxes()) return false;
     const l = list();
     const saved = [];
     for (const p of l) {
@@ -2108,14 +2211,10 @@ function editOpeningPrices(td, c, day, restoreOpts = null) {
         packType: String(p.packType || ''), label: String(p.label || ''), category: String(p.category || ''),
         size: String(p.size || ''), price: String(p.price).trim(),
       };
-      // V168 · empty / 0 boxes = no boxes (do not keep the previous count)
-      if (bx === null || bx === undefined || bx === '' || Number(bx) === 0) {
-        saved.push(entry);
-        continue;
-      }
+      // V226 · every price requires Boxes sold > 0 (blocked earlier by assertPricesHaveBoxes)
       if (Number.isNaN(Number(bx))) { toast(`${p.variety || ''} ${p.size}: boxes must be a number.`, true); return false; }
       bx = Math.round(Number(bx) * 1000) / 1000;
-      if (bx < 0) { toast(`${p.variety || ''} ${p.size}: boxes cannot be negative.`, true); return false; }
+      if (!(bx > 0)) { assertPricesHaveBoxes(); return false; }
       if (Number.isFinite(avail) && bx > avail + 1e-9) {
         toast(`${p.variety || ''} ${p.size}: ${bx} boxes > ${avail} remaining for this day (other days already used ${(fromDesp || Number(p._total) || 0) - avail}).`, true);
         return false;
@@ -2159,6 +2258,8 @@ function editOpeningPrices(td, c, day, restoreOpts = null) {
     return ok;
   };
   const close = async save => {
+    // V226 · Save and Cancel both blocked if any price lacks Boxes sold
+    if (!assertPricesHaveBoxes()) return;
     if (save) { if (await persistDay() === false) return; }
     closeFilter();
     box.remove(); td.classList.remove('editing'); renderContainers();
@@ -2190,6 +2291,7 @@ function editOpeningPrices(td, c, day, restoreOpts = null) {
       return;
     }
     const act = e.target.closest('[data-a]')?.dataset.a; if (!act) return;
+    if (act === 'opalertdismiss') { e.preventDefault(); hideOpAlert(); return; }
     if (act === 'pasteprices') {
       e.preventDefault();
       showShotPanel();
@@ -2197,6 +2299,12 @@ function editOpeningPrices(td, c, day, restoreOpts = null) {
     }
     if (act === 'shotparse') { e.preventDefault(); parseShotText(); return; }
     if (act === 'shotapply') { e.preventDefault(); applyShotPrices(); return; }
+    if (act === 'shotpackapply') {
+      e.preventDefault();
+      const sel = box.querySelector('.op-shot-packsel');
+      applyShotPackingToMissing(sel?.value || '');
+      return;
+    }
     if (act === 'shotclose') {
       e.preventDefault();
       const panel = box.querySelector('#opShotPanel');
@@ -8504,21 +8612,53 @@ const nwNorm = (w, species) => {
   if (/cherr/i.test(String(species || ''))) s = s.replace(/\b(\d+)\.0(\s*kg)\b/gi, '$1$2');
   return s;
 };
+/** Packing Type for one fruit line from combos (v2|species|variety|nw|pack|label|size|cat) — not container-wide top. */
+function packFromCombo(c, species, variety, label, size, netWeight) {
+  const wantSp = U(species), wantVa = U(variety), wantLb = U(label), wantSz = U(size);
+  const wantKg = kgOf(netWeight);
+  let best = '', bestBoxes = -1;
+  for (const [k, boxes] of Object.entries(c.combos || {})) {
+    if (!k.startsWith('v2|')) continue;
+    const [, sp, va, nw, pt, lb, sz] = k.split('|');
+    if (!pt || U(sp) !== wantSp || U(va) !== wantVa || U(lb) !== wantLb || U(sz) !== wantSz) continue;
+    if (wantKg != null && nw && kgOf(nw) != null && kgOf(nw) !== wantKg) continue;
+    const n = Number(boxes) || 0;
+    if (n >= bestBoxes) { bestBoxes = n; best = pt; }
+  }
+  return U(best);
+}
+/** Category from the matching combo when Despachos left Category empty on the cmp key. */
+function catFromCombo(c, species, variety, label, size, netWeight) {
+  const wantSp = U(species), wantVa = U(variety), wantLb = U(label), wantSz = U(size);
+  const wantKg = kgOf(netWeight);
+  for (const [k] of Object.entries(c.combos || {})) {
+    if (!k.startsWith('v2|')) continue;
+    const [, sp, va, nw, , lb, sz, cat] = k.split('|');
+    if (U(sp) !== wantSp || U(va) !== wantVa || U(lb) !== wantLb || U(sz) !== wantSz) continue;
+    if (wantKg != null && nw && kgOf(nw) != null && kgOf(nw) !== wantKg) continue;
+    if (String(cat || '').trim()) return U(cat);
+  }
+  return '';
+}
 // every Despachos line of a container: { market, species, variety, envase, category, label, size, netWeight, packType, vessel, boxes }
 function cmpLines(c) {
   const vessel = U(c.vesselName);
   const manCat = U(manVal(c, 'category')), manMarket = U(manVal(c, 'market'));
   const manPack = U(manVal(c, 'packType')), manEnv = U(manVal(c, 'packaging'));
   const bdPack = U(topBd(c, 'packType')), bdCat = U(topBd(c, 'category'));
-  const fillCat = (cat, label) => U(cat) || manCat || bdCat || catFromLabel(label) || '';
-  const fillPack = pack => U(pack) || manPack || bdPack || '';
+  const fillCat = (cat, label, species, variety, size, netWeight) =>
+    U(cat) || catFromCombo(c, species, variety, label, size, netWeight) || manCat || bdCat || catFromLabel(label) || '';
+  // Prefer per-line combo pack (fixes empty cmp packType wrongly filled with container topBd = Granel)
+  const fillPack = (pack, species, variety, label, size, netWeight) =>
+    packFromCombo(c, species, variety, label, size, netWeight) || U(pack) || manPack || bdPack || '';
   if (c.cmp && Object.keys(c.cmp).length) return Object.entries(c.cmp).map(([k, boxes]) => {
     const [, market, species, variety, envase, category, label, size, netWeight, packType] = k.split('|');
     return {
       market: U(market) || manMarket || NO_COL, species: U(species), variety: U(variety),
-      envase: U(envase) || manEnv || NO_COL, category: fillCat(category, label),
+      envase: U(envase) || manEnv || NO_COL,
+      category: fillCat(category, label, species, variety, size, netWeight),
       label: U(label), size: U(size), netWeight: nwNorm(netWeight, species || c.species),
-      packType: fillPack(packType), vessel, boxes,
+      packType: fillPack(packType, species, variety, label, size, netWeight), vessel, boxes,
     };
   });
   // loaded before market / envase code were read: they show up once the Despachos is uploaded again
@@ -8526,17 +8666,17 @@ function cmpLines(c) {
     const [, species, variety, netWeight, packType, label, size, category] = k.split('|');
     return {
       market: manMarket || NO_COL, species: U(species), variety: U(variety),
-      envase: manEnv || NO_COL, category: fillCat(category, label),
+      envase: manEnv || NO_COL, category: fillCat(category, label, species, variety, size, netWeight),
       label: U(label), size: U(size), netWeight: nwNorm(netWeight, species || c.species),
-      packType: fillPack(packType), vessel, boxes,
+      packType: fillPack(packType, species, variety, label, size, netWeight), vessel, boxes,
     };
   });
 }
-/** Strict match: Opening Prices Category + Packing Type must equal the Despachos line (after inference fills). */
+/** Match Opening Prices to Despachos line: size/species/variety/label required; Category/Pack only when both sides have them. */
 function cmpPriceHitsLine(l, p, c) {
   if (l.size !== U(p.size) || l.species !== U(p.species || c.species) || l.variety !== U(p.variety) || l.label !== U(p.label)) return false;
-  if (p.category && l.category !== U(p.category)) return false;
-  if (p.packType && l.packType !== U(p.packType)) return false;
+  if (p.category && l.category && l.category !== U(p.category)) return false;
+  if (p.packType && l.packType && l.packType !== U(p.packType)) return false;
   if (p.netWeight && l.netWeight && kgOf(l.netWeight) !== kgOf(p.netWeight)) return false;
   return true;
 }
@@ -8597,12 +8737,6 @@ function renderComparativa() {
     const total = x.bySz.get(z) || 0;
     return total > 0 && sold > 0 ? Math.round(sold / total * 1000) / 10 : null;
   };
-  // per size: best average of non-office clients (not FC / not LOF), to flag our office when below
-  const best = new Map();
-  for (const z of sizes) for (const x of cols) {
-    const l = x.pr.get(z); if (x.ours || !l || !l.length) continue;
-    const a = avg(l); if (a === null) continue; if (!best.has(z) || a > best.get(z).a) best.set(z, { a, x });
-  }
   // heat range per size (and for Total row): green = higher, red = lower, intensity by how far from the midpoint
   const rangeOf = avgs => {
     const nums = avgs.filter(n => n !== null && n !== undefined);
@@ -8628,23 +8762,59 @@ function renderComparativa() {
   // weighted average of the sizes shown that have prices (weight = boxes of that size); sizes without prices are left out
   const wavg = x => { let s = 0, b = 0; for (const z of sizes) { const l = x.pr.get(z), n = x.bySz.get(z) || 0, a = l?.length ? avg(l) : null; if (a !== null && n) { s += a * n; b += n; } } return b ? { a: Math.round(s / b * 10) / 10, b } : null; };
   const totalRange = rangeOf(cols.map(x => wavg(x)?.a ?? null));
-  // hover box of the Total price: weighted average for that Cod Nave, the boxes it covers and their share of the container
-  const wtip = (x, w) => `<b>Weighted average price · Cod Nave ${esc(x.c.vesselCode)}</b><br>¥${w.a} per box<br>Covers ${fmtBoxes(w.b)} boxes (sizes with prices)<br>${x.all ? Math.round(w.b / x.all * 1000) / 10 : 0}% of the ${fmtBoxes(x.all)} boxes in container ${esc(x.c.containerNo || '—')}`;
-  let lows = 0;
+  // V226 · LOF/FC lose to external → red; lose only to another LOF/FC → orange
+  const loseFlag = (x, z, a) => {
+    if (!isLofClient(x.c.client) && !isFC(x.c.client)) return '';
+    if (a === null) return '';
+    const beaters = cols.filter(o => o !== x).map(o => {
+      const ol = o.pr.get(z) || [];
+      return { o, a: ol.length ? avg(ol) : null };
+    }).filter(t => t.a !== null && t.a > a);
+    if (!beaters.length) return '';
+    if (beaters.some(t => !t.o.ours)) return 'low';       // vs non-LOF / non-office → red
+    if (beaters.some(t => t.o.ours)) return 'low-lof';  // vs other LOF/FC only → orange
+    return '';
+  };
+  state.cmp.priceDetail = new Map();
+  let lowsExt = 0, lowsLof = 0;
   const cell = (x, z) => {
     const b = x.bySz.get(z) || 0, l = x.pr.get(z) || [];
-    let tip = l.map(p => `${fmt(p.d)}: ${p.txt}`).join('\n');
-    const a = l.length ? avg(l) : null, o = best.get(z);
-    const pct = soldPctFor(x, z);
-    const low = x.ours && a !== null && o && a < o.a;
-    if (low) { lows++; tip += `\n\n▼ ¥${Math.round((o.a - a) * 10) / 10} below ${o.x.c.client || '—'} · ${o.x.c.vesselCode} (¥${o.a})`; }
-    if (pct != null && pct < 100) tip += `\n\n⚠ Only ${pct}% of this size sold so far (weighted avg on sold boxes).`;
+    const a = l.length ? avg(l) : null;
+    const pctSize = soldPctFor(x, z);
+    const flag = loseFlag(x, z, a);
+    if (flag === 'low') lowsExt++;
+    if (flag === 'low-lof') lowsLof++;
     const heat = heatOf(a, rangeBySize.get(z));
-    if (a !== null && rangeBySize.get(z)) {
-      const r = rangeBySize.get(z);
-      tip += `\n\nHeat vs same size (filters): ¥${r.min}–¥${r.max} · ${heat.cls === 'hi' ? 'higher' : heat.cls === 'lo' ? 'lower' : 'mid'} among containers shown`;
+    const boxesSold = l.reduce((s, p) => s + (p.boxes > 0 ? p.boxes : 0), 0);
+    const ranked = cols.map(o => {
+      const ol = o.pr.get(z) || [];
+      const oa = ol.length ? avg(ol) : null;
+      return oa === null ? null : {
+        key: o.c.key, client: o.c.client || '—', vesselCode: o.c.vesselCode, containerNo: o.c.containerNo || '—',
+        ours: !!o.ours, lof: isLofClient(o.c.client), avg: oa,
+        boxesSold: ol.reduce((s, p) => s + (p.boxes > 0 ? p.boxes : 0), 0),
+        sizeBoxes: o.bySz.get(z) || 0,
+      };
+    }).filter(Boolean).sort((p, q) => q.avg - p.avg || String(p.vesselCode).localeCompare(String(q.vesselCode), undefined, { numeric: true }));
+    const rank = ranked.findIndex(r => r.key === x.c.key) + 1;
+    const peers = ranked.filter(r => r.key !== x.c.key);
+    const detailKey = `${x.c.key}||${z}`;
+    if (a !== null) {
+      state.cmp.priceDetail.set(detailKey, {
+        key: x.c.key, vesselCode: x.c.vesselCode, containerNo: x.c.containerNo || '—', client: x.c.client || '—',
+        size: z, avg: a, boxesSold, sizeBoxes: b,
+        containerPct: pctSold(x.c) || '—',
+        sizeSoldPct: pctSize,
+        days: l.map(p => ({ d: p.d, n: p.n, boxes: p.boxes, txt: p.txt })),
+        rank: rank || null, rankOf: ranked.length, ranked, peers, flag,
+      });
     }
-    return `<td class="b g ${x.fc || x.ours ? 'fc' : ''}">${b ? fmtBoxes(b) : ''}</td><td class="p ${x.fc || x.ours ? 'fc' : ''} ${low ? 'low' : ''} ${heat.cls}"${heat.style ? ` style="${heat.style}"` : ''} title="${esc(tip)}">${a !== null ? `${low ? '▼ ' : ''}¥${a}${l.length > 1 || (l[0]?.boxes > 0) ? `<small>w.avg${pct != null && pct < 100 ? ` · ${pct}% sold` : ''}</small>` : ''}${low ? `<small>best other ¥${o.a}</small>` : ''}` : ''}</td>`;
+    const mark = flag === 'low' ? '▼ ' : flag === 'low-lof' ? '▾ ' : '';
+    const style = flag === 'low-lof'
+      ? 'background:rgba(232,140,40,0.55);color:#1a1000'
+      : (heat.style || '');
+    const heatCls = flag === 'low-lof' ? '' : heat.cls;
+    return `<td class="b g ${x.fc || x.ours ? 'fc' : ''}">${b ? fmtBoxes(b) : ''}</td><td class="p ${a !== null ? 'has-price' : ''} ${x.fc || x.ours ? 'fc' : ''} ${flag} ${heatCls}"${style ? ` style="${style}"` : ''}${a !== null ? ` data-cmpprice="${esc(detailKey)}"` : ''}>${a !== null ? `${mark}¥${a}${l.length > 1 || (l[0]?.boxes > 0) ? `<small>w.avg${pctSize != null && pctSize < 100 ? ` · ${pctSize}% sold` : ''}</small>` : ''}${flag === 'low' ? `<small>below non-LOF</small>` : flag === 'low-lof' ? `<small>below other LOF</small>` : ''}` : ''}</td>`;
   };
   const table = !cols.length ? '<p class="dnote">No boxes for the selected filters.</p>' : `<div class="cg-wrap"><table class="cg-t">
     <thead><tr><th rowspan="2" class="sz">Size</th>${cols.map(x => `<th colspan="2" class="g ${x.fc ? 'fc' : ''}"><b>${esc(x.c.vesselCode)}</b> · ${esc(x.c.containerNo || '—')}<small>${esc(x.c.client || '—')}</small>${String(x.c.salesCity || '').trim() ? `<small>${esc(String(x.c.salesCity).trim())}</small>` : ''}<small>${esc(x.c.vesselName || '')}</small></th>`).join('')}</tr>
@@ -8652,13 +8822,35 @@ function renderComparativa() {
     <tbody>${sizes.map(z => `<tr class="${state.cmp.pinSz?.has(z) ? 'pin' : ''}" data-sz="${esc(z)}"><td class="sz" title="Click size to pin / unpin this row">${esc(z)}</td>${cols.map(x => cell(x, z)).join('')}</tr>`).join('')}</tbody>
     <tfoot><tr><td class="sz">Total</td>${cols.map(x => {
       const w = wavg(x); const heat = heatOf(w?.a ?? null, totalRange);
-      return `<td class="b g ${x.fc ? 'fc' : ''}">${fmtBoxes(x.total)}</td><td class="p ${x.fc ? 'fc' : ''} ${heat.cls}"${heat.style ? ` style="${heat.style}"` : ''}${w ? ` data-tip="${esc(wtip(x, w))}"` : ''}>${w ? `¥${w.a}` : ''}</td>`;
+      const tKey = w ? `${x.c.key}||__TOTAL__` : '';
+      if (w) {
+        const peersT = cols.filter(o => o !== x && wavg(o)).map(o => {
+          const ow = wavg(o);
+          return { key: o.c.key, client: o.c.client || '—', vesselCode: o.c.vesselCode, containerNo: o.c.containerNo || '—', ours: !!o.ours, lof: isLofClient(o.c.client), avg: ow.a, boxesSold: ow.b, sizeBoxes: o.total };
+        }).sort((p, q) => q.avg - p.avg);
+        const rankedT = [{ key: x.c.key, client: x.c.client || '—', vesselCode: x.c.vesselCode, containerNo: x.c.containerNo || '—', ours: !!x.ours, lof: isLofClient(x.c.client), avg: w.a, boxesSold: w.b, sizeBoxes: x.total }, ...peersT]
+          .sort((p, q) => q.avg - p.avg);
+        state.cmp.priceDetail.set(tKey, {
+          key: x.c.key, vesselCode: x.c.vesselCode, containerNo: x.c.containerNo || '—', client: x.c.client || '—',
+          size: 'TOTAL (filtered sizes)', avg: w.a, boxesSold: w.b, sizeBoxes: x.total,
+          containerPct: pctSold(x.c) || '—', sizeSoldPct: null,
+          days: sizes.flatMap(z => (x.pr.get(z) || []).map(p => ({ d: p.d, n: p.n, boxes: p.boxes, txt: `${z} · ${p.txt}` }))),
+          rank: rankedT.findIndex(r => r.key === x.c.key) + 1, rankOf: rankedT.length, ranked: rankedT, peers: peersT, flag: '',
+        });
+      }
+      return `<td class="b g ${x.fc ? 'fc' : ''}">${fmtBoxes(x.total)}</td><td class="p ${w ? 'has-price' : ''} ${x.fc ? 'fc' : ''} ${heat.cls}"${heat.style ? ` style="${heat.style}"` : ''}${w ? ` data-cmpprice="${esc(tKey)}"` : ''}>${w ? `¥${w.a}` : ''}</td>`;
     }).join('')}</tr></tfoot></table></div>`;
+  const lowNotes = [
+    lowsExt ? `▼ ${lowsExt} LOF / Fruit Color price${lowsExt === 1 ? '' : 's'} below a non-LOF client (red).` : '',
+    lowsLof ? `▾ ${lowsLof} LOF / Fruit Color price${lowsLof === 1 ? '' : 's'} below another LOF / office client (orange).` : '',
+  ].filter(Boolean).join(' ');
   $('#cmpBody').innerHTML = `<div class="cf">${filters}</div>
-    <p class="dnote">${cols.length} container${cols.length === 1 ? '' : 's'} · ${fmtBoxes(cols.reduce((a, x) => a + x.total, 0))} boxes (Despachos). Cod Nave columns stay visible even without prices so you can compare fruit. Opening Prices = <b>box-weighted</b> average of every price in Tracking (all days) for fruit that passes the filters; blank = no price yet. Green = higher / red = lower among containers for that size. Hover a price to see each day.${noPriceSz ? ` ${noPriceSz} size${noPriceSz === 1 ? '' : 's'} still without Opening Prices.` : pricedSz ? '' : ' No Opening Prices yet for this filter — boxes only.'}</p>
-    ${lows ? `<p class="cmp-low">▼ ${lows} Fruit Color / LOF average${lows === 1 ? '' : 's'} below a non-LOF client for the same size.</p>` : ''}
+    <p class="dnote">${cols.length} container${cols.length === 1 ? '' : 's'} · ${fmtBoxes(cols.reduce((a, x) => a + x.total, 0))} boxes (Despachos). Opening Prices = <b>box-weighted</b> average (all days) for fruit that passes the filters. <b>Click a price</b> for details (up to <b>2</b> at once). Orange = LOF below other LOF; red = LOF below non-LOF.${noPriceSz ? ` ${noPriceSz} size${noPriceSz === 1 ? '' : 's'} still without Opening Prices.` : pricedSz ? '' : ' No Opening Prices yet for this filter — boxes only.'}</p>
+    ${lowNotes ? `<p class="cmp-low">${lowNotes}</p>` : ''}
     ${table}`;
+  // Keep open price cards across filter re-renders only if keys still exist (re-bind after render)
   placeCfPop();
+  placeAllCmpPricePops();
   if (state.cmp.open === 'vessel') {
     const inp = document.querySelector('.cf-search[data-cfsearch="vessel"]');
     if (inp) {
@@ -8667,6 +8859,152 @@ function renderComparativa() {
       try { inp.setSelectionRange(len, len); } catch { /* ignore */ }
     }
   }
+}
+/** Up to 2 Comparison price cards open at once (order = open order). */
+if (!state.cmp.openPrices) state.cmp.openPrices = []; // [{ key, detailKey, detail }]
+function cmpPricePopHost() {
+  let host = $('#cmpPricePops');
+  if (!host) {
+    host = document.createElement('div');
+    host.id = 'cmpPricePops';
+    document.body.appendChild(host);
+  }
+  return host;
+}
+function cmpPricePopEl(key) {
+  return [...document.querySelectorAll('.cmp-price-pop')].find(el => el.dataset.cmpkey === key);
+}
+function closeCmpPricePop(key) {
+  if (key == null) {
+    state.cmp.openPrices = [];
+    cmpPricePopHost().innerHTML = '';
+    return;
+  }
+  state.cmp.openPrices = (state.cmp.openPrices || []).filter(p => p.key !== key);
+  cmpPricePopEl(key)?.remove();
+}
+/** Keep the whole card inside the viewport (flip above / clamp / max-height scroll). */
+function placeCmpPricePop(el, anchor) {
+  if (!el) return;
+  const m = 8;
+  const maxW = Math.min(400, innerWidth - m * 2);
+  el.style.width = maxW + 'px';
+  el.style.maxHeight = (innerHeight - m * 2) + 'px';
+  el.style.left = m + 'px';
+  el.style.top = m + 'px';
+  let h = el.offsetHeight;
+  const r = anchor?.getBoundingClientRect?.() || { left: m, right: m + maxW, top: m, bottom: m + 40 };
+  const below = innerHeight - r.bottom - m;
+  const above = r.top - m;
+  let top;
+  if (h <= below - 6) top = r.bottom + 6;
+  else if (h <= above - 6) top = r.top - 6 - h;
+  else if (below >= above) {
+    el.style.maxHeight = Math.max(140, below - 6) + 'px';
+    h = el.offsetHeight;
+    top = r.bottom + 6;
+  } else {
+    el.style.maxHeight = Math.max(140, above - 6) + 'px';
+    h = el.offsetHeight;
+    top = Math.max(m, r.top - 6 - h);
+  }
+  top = Math.max(m, Math.min(top, innerHeight - h - m));
+  const left = Math.max(m, Math.min(r.left, innerWidth - maxW - m));
+  el.style.top = top + 'px';
+  el.style.left = left + 'px';
+  // Final clamp after scrollbars / font metrics
+  requestAnimationFrame(() => {
+    const rr = el.getBoundingClientRect();
+    let t = rr.top, l = rr.left;
+    if (rr.bottom > innerHeight - m) t = Math.max(m, innerHeight - rr.height - m);
+    if (rr.right > innerWidth - m) l = Math.max(m, innerWidth - rr.width - m);
+    if (t < m) t = m;
+    if (l < m) l = m;
+    if (rr.height > innerHeight - m * 2) el.style.maxHeight = (innerHeight - m * 2) + 'px';
+    el.style.top = t + 'px';
+    el.style.left = l + 'px';
+  });
+}
+function placeAllCmpPricePops() {
+  const opens = state.cmp.openPrices || [];
+  if (opens.length === 2) {
+    // Side-by-side: both fully on screen
+    const m = 8, gap = 10;
+    const eachW = Math.min(400, Math.floor((innerWidth - m * 2 - gap) / 2));
+    const maxH = innerHeight - m * 2;
+    opens.forEach((p, i) => {
+      const el = cmpPricePopEl(p.key);
+      if (!el) return;
+      el.style.width = eachW + 'px';
+      el.style.maxHeight = maxH + 'px';
+      el.style.left = (m + i * (eachW + gap)) + 'px';
+      el.style.top = m + 'px';
+    });
+    return;
+  }
+  for (const p of opens) {
+    const el = cmpPricePopEl(p.key);
+    if (!el) continue;
+    const cell = [...document.querySelectorAll('td.p[data-cmpprice]')].find(td => td.dataset.cmpprice === p.detailKey);
+    placeCmpPricePop(el, cell);
+  }
+}
+function renderCmpPriceCard(detail) {
+  const ord = n => { const s = ['th', 'st', 'nd', 'rd'], v = n % 100; return n + (s[(v - 20) % 10] || s[v] || s[0]); };
+  const daysHtml = (detail.days || []).length
+    ? `<table class="cmp-price-days"><thead><tr><th>Date</th><th>Price</th><th>Boxes</th><th>Detail</th></tr></thead><tbody>${
+      detail.days.slice().sort((a, b) => String(a.d).localeCompare(String(b.d))).map(p =>
+        `<tr><td>${esc(fmt(p.d))}</td><td class="num">¥${esc(String(p.n))}</td><td class="num">${p.boxes > 0 ? fmtBoxes(p.boxes) : '—'}</td><td>${esc(p.txt || '')}</td></tr>`
+      ).join('')
+    }</tbody></table>`
+    : '<p class="dnote">No day breakdown.</p>';
+  const peersHtml = (detail.peers || []).length
+    ? `<ul class="cmp-price-peers">${detail.peers.map(p =>
+      `<li><b>${esc(p.client)}</b> · ${esc(p.vesselCode)} · ${esc(p.containerNo)} · ¥${p.avg}${p.lof || p.ours ? ' <small>(LOF/office)</small>' : ''} · ${fmtBoxes(p.boxesSold)} bx sold</li>`
+    ).join('')}</ul>`
+    : '<p class="dnote">No other clients with this size under the current filters.</p>';
+  const rankHtml = detail.rank && detail.rankOf
+    ? `<p><b>Ranking:</b> ${ord(detail.rank)} of ${detail.rankOf} (highest price = 1st) for size ${esc(detail.size)}.</p>
+       <ol class="cmp-price-rank">${(detail.ranked || []).map(r =>
+         `<li class="${r.key === detail.key ? 'me' : ''}">${esc(r.client)} · ${esc(r.vesselCode)} · ¥${r.avg}</li>`
+       ).join('')}</ol>`
+    : '';
+  return `<div class="cmp-price-card">
+    <button type="button" class="x" data-cmppriceclose aria-label="Close">×</button>
+    <h3>¥${esc(String(detail.avg))} · ${esc(detail.client)} · ${esc(detail.vesselCode)}</h3>
+    <p class="dnote">${esc(detail.containerNo)} · Size <b>${esc(detail.size)}</b>${detail.flag === 'low' ? ' · <span class="cmp-flag-red">below non-LOF</span>' : detail.flag === 'low-lof' ? ' · <span class="cmp-flag-orange">below other LOF</span>' : ''}</p>
+    <p><b>Boxes sold at this price:</b> ${fmtBoxes(detail.boxesSold)}${detail.sizeBoxes ? ` <small>(of ${fmtBoxes(detail.sizeBoxes)} boxes of this size in filters)</small>` : ''}</p>
+    <p><b>% of container sold (Tracking):</b> ${esc(String(detail.containerPct))}${detail.sizeSoldPct != null ? ` · this size ${detail.sizeSoldPct}% sold` : ''}</p>
+    <h4>Other clients (same filters / size)</h4>
+    ${peersHtml}
+    <h4>Price ranking</h4>
+    ${rankHtml || '<p class="dnote">Only this container has a price for this size.</p>'}
+    <h4>Dates that compose this price</h4>
+    ${daysHtml}
+  </div>`;
+}
+function openCmpPricePop(detail, anchor, detailKey) {
+  if (!detail) return;
+  const key = detailKey || `${detail.key}||${detail.size}`;
+  if (!state.cmp.openPrices) state.cmp.openPrices = [];
+  // Toggle off if same price clicked again
+  if (state.cmp.openPrices.some(p => p.key === key)) {
+    closeCmpPricePop(key);
+    placeAllCmpPricePops();
+    return;
+  }
+  // Max 2: drop the oldest
+  while (state.cmp.openPrices.length >= 2) {
+    closeCmpPricePop(state.cmp.openPrices[0].key);
+  }
+  state.cmp.openPrices.push({ key, detailKey: key, detail });
+  const el = document.createElement('div');
+  el.className = 'cmp-price-pop';
+  el.dataset.cmpkey = key;
+  el.innerHTML = renderCmpPriceCard(detail);
+  cmpPricePopHost().appendChild(el);
+  if (state.cmp.openPrices.length === 1) placeCmpPricePop(el, anchor);
+  else placeAllCmpPricePops();
 }
 // keep the open filter box fully on screen and above everything (flips up / left when there is no room)
 function placeCfPop() {
@@ -8683,7 +9021,8 @@ function placeCfPop() {
   pop.style.top = Math.max(m, top) + 'px';
   pop.style.left = Math.max(m, Math.min(r.left, innerWidth - w - m)) + 'px';
 }
-addEventListener('resize', placeCfPop); addEventListener('scroll', placeCfPop, true);
+addEventListener('resize', () => { placeCfPop(); placeAllCmpPricePops(); });
+addEventListener('scroll', () => { placeCfPop(); placeAllCmpPricePops(); }, true);
 
 // V170 · Comparison Vessel filter: type to narrow the chip list
 document.addEventListener('input', e => {
@@ -8782,6 +9121,23 @@ document.addEventListener('click', e => {
     renderAdj(); return;
   }
   if (e.target.id === 'adjClear') { adjAssign(''); return; }
+  // V226/V227 · Comparison: click price → up to 2 detail panels (× closes one; click same price toggles)
+  const cmpClose = e.target.closest('[data-cmppriceclose]');
+  if (cmpClose) {
+    e.preventDefault();
+    const pop = cmpClose.closest('.cmp-price-pop');
+    closeCmpPricePop(pop?.dataset.cmpkey);
+    placeAllCmpPricePops();
+    return;
+  }
+  const cgPrice = e.target.closest('td.p[data-cmpprice]');
+  if (cgPrice) {
+    e.preventDefault();
+    const detailKey = cgPrice.dataset.cmpprice;
+    const detail = state.cmp.priceDetail?.get(detailKey);
+    openCmpPricePop(detail, cgPrice, detailKey);
+    return;
+  }
   // V160 · Comparison: click Size (calibre) to pin / unpin the row
   const cgsz = e.target.closest('.cg-t tbody td.sz');
   if (cgsz) {
@@ -10805,7 +11161,7 @@ document.addEventListener('keydown', e => {
 
 // current week number at the top, in Chinese (ISO week)
 // Kuai Tracking version: +1 with every change (shown in Settings)
-const APP_VERSION = 'V221';
+const APP_VERSION = 'V227';
 
 // ---------- Settings: delete one container (password) or all data ----------
 const shipSig = x => {
@@ -10927,47 +11283,50 @@ document.addEventListener('click', async e => {
 })();
 
 // ---------- Pallet Finder ----------
-/** Compact "NAME · Nbx" list from a { name: boxes } map. */
-const pfDimLine = (map, sortSize = false) => {
+/** Names only from a { name: boxes } map (no box counts — those go on the grower title). */
+const pfDimNames = (map, sortSize = false) => {
   const e = Object.entries(map || {}).filter(([, n]) => n > 0);
   if (!e.length) return '';
   e.sort((a, b) => sortSize ? bySize(a[0], b[0]) : b[1] - a[1] || String(a[0]).localeCompare(String(b[0])));
-  return e.map(([name, n]) => `${esc(name)} · ${fmtBoxes(n)}`).join(' · ');
+  return e.map(([name]) => esc(name)).join(' · ');
 };
-/** Grower block for Pallet Finder: 1 grower = name; multi = each grower with size/variety/label/pack. */
+/** One column of Size / Variety / Label / Packing lines (no box counts). */
+const pfGrowerDims = g => {
+  const lines = [
+    pfDimNames(g?.size, true) && `Size: ${pfDimNames(g.size, true)}`,
+    pfDimNames(g?.variety) && `Variety: ${pfDimNames(g.variety)}`,
+    pfDimNames(g?.label) && `Label: ${pfDimNames(g.label)}`,
+    pfDimNames(g?.packType) && `Packing: ${pfDimNames(g.packType)}`,
+  ].filter(Boolean);
+  return lines.length ? `<div class="pf-dims">${lines.map(t => `<div>${t}</div>`).join('')}</div>` : '';
+};
+/** Grower block for Pallet Finder: title with "N boxes"; sub-items in a column without repeating boxes. */
 function pfGrowerHTML(p) {
   const byG = p.byGrower && typeof p.byGrower === 'object' ? p.byGrower : null;
   const fromBy = Object.entries((p.by || {}).grower || {}).sort((a, b) => b[1] - a[1] || String(a[0]).localeCompare(String(b[0])));
   if (byG && Object.keys(byG).length) {
     const rows = Object.entries(byG).sort((a, b) => (b[1].boxes || 0) - (a[1].boxes || 0) || String(a[0]).localeCompare(String(b[0])));
-    if (rows.length === 1) {
-      const [name, g] = rows[0];
-      return `<span>Grower</span><b>${esc(name)}${g.boxes ? ` · ${fmtBoxes(g.boxes)}` : ''}</b>`;
-    }
-    const detail = rows.map(([name, g]) => {
-      const bits = [
-        pfDimLine(g.size, true) && `Size: ${pfDimLine(g.size, true)}`,
-        pfDimLine(g.variety) && `Variety: ${pfDimLine(g.variety)}`,
-        pfDimLine(g.label) && `Label: ${pfDimLine(g.label)}`,
-        pfDimLine(g.packType) && `Packing: ${pfDimLine(g.packType)}`,
-      ].filter(Boolean);
-      return `<div class="pf-grower"><b>${esc(name)}</b> · ${fmtBoxes(g.boxes || 0)}${bits.length ? `<small>${bits.join(' · ')}</small>` : ''}</div>`;
-    }).join('');
+    const detail = rows.map(([name, g]) =>
+      `<div class="pf-grower"><div class="pf-grower-h"><b>${esc(name)}</b> · ${fmtBoxes(g.boxes || 0)} boxes</div>${pfGrowerDims(g)}</div>`
+    ).join('');
+    if (rows.length === 1) return `<span>Grower</span><b class="pf-growers">${detail}</b>`;
     return `<span>Growers</span><b class="pf-growers">${rows.length} growers · ${fmtBoxes(p.boxes || 0)} boxes${detail}</b>`;
   }
   if (!fromBy.length) return `<span>Grower</span><b class="pf-no">No grower in Despacho</b>`;
   if (fromBy.length === 1) {
-    return `<span>Grower</span><b>${esc(fromBy[0][0])} · ${fmtBoxes(fromBy[0][1])}</b>`;
+    return `<span>Grower</span><b>${esc(fromBy[0][0])} · ${fmtBoxes(fromBy[0][1])} boxes</b>`;
   }
-  // Multi growers without byGrower yet: list growers + shared pallet mix
-  const mix = [
-    pfDimLine((p.by || {}).size, true) && `Size: ${pfDimLine((p.by || {}).size, true)}`,
-    pfDimLine((p.by || {}).variety) && `Variety: ${pfDimLine((p.by || {}).variety)}`,
-    pfDimLine((p.by || {}).label) && `Label: ${pfDimLine((p.by || {}).label)}`,
-    pfDimLine((p.by || {}).packType) && `Packing: ${pfDimLine((p.by || {}).packType)}`,
-  ].filter(Boolean).join(' · ');
-  const list = fromBy.map(([name, n]) => `<div class="pf-grower"><b>${esc(name)}</b> · ${fmtBoxes(n)}</div>`).join('');
-  return `<span>Growers</span><b class="pf-growers">${fromBy.length} growers · ${fmtBoxes(p.boxes || 0)} boxes${list}${mix ? `<small class="pf-mix">Pallet mix (not split by grower yet): ${mix}</small>` : ''}</b>`;
+  // Multi growers without byGrower yet: list growers + shared pallet mix (column, no box counts on dims)
+  const mix = pfGrowerDims({
+    size: (p.by || {}).size,
+    variety: (p.by || {}).variety,
+    label: (p.by || {}).label,
+    packType: (p.by || {}).packType,
+  });
+  const list = fromBy.map(([name, n]) =>
+    `<div class="pf-grower"><div class="pf-grower-h"><b>${esc(name)}</b> · ${fmtBoxes(n)} boxes</div></div>`
+  ).join('');
+  return `<span>Growers</span><b class="pf-growers">${fromBy.length} growers · ${fmtBoxes(p.boxes || 0)} boxes${list}${mix ? `<small class="pf-mix">Pallet mix (not split by grower yet)</small>${mix}` : ''}</b>`;
 }
 function renderPallets() {
   const q = U($('#pfInput').value).replace(/\s+/g, '');
