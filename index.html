@@ -10,7 +10,7 @@
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Saira:wght@400;500;600;700&family=Chivo+Mono:wght@400;500;600;700&family=Noto+Sans+SC:wght@500;700&display=swap">
-<link rel="stylesheet" href="style.css?v=221">
+<link rel="stylesheet" href="style.css?v=307">
 <script>
 try {
   const t = localStorage.getItem('kt-theme');
@@ -60,6 +60,16 @@ try {
       <div class="pub-link" id="pubLinkRow" hidden><span id="pubLink"></span><button id="pubCopy" class="btn ghost" type="button">Copy link</button></div>
       <div class="set-row"><span class="dnote">Publishing</span><button id="pubSwitch" class="switch" type="button" role="switch" aria-checked="false"><span class="knob"></span><span class="lbl">OFF</span></button></div>
     </div>
+    <div class="set-row col" id="braulioBox">
+      <div>
+        <b>Braulio's link</b>
+        <p>Read-only GitHub Pages view Braulio uses. If it is behind the data on this PC, press the button to publish what you have now.</p>
+      </div>
+      <div class="pub-status" id="braulioStatus">Checking…</div>
+      <div class="pub-form">
+        <button id="braulioUpdate" class="btn hot" type="button">Update Braulio's link</button>
+      </div>
+    </div>
     <div class="set-row">
       <div>
         <b>Colors</b>
@@ -94,6 +104,14 @@ try {
     </div>
     <div class="set-row">
       <div>
+        <b>Restore full backup</b>
+        <p>Load a <b>Kuai Tracking db …json</b> from <b>Saves\Full DB</b> (or any full db.json). Replaces all Tracking data with that snapshot. A safety copy of the current data is saved first.</p>
+      </div>
+      <label class="btn ghost" for="restoreDbFile">Restore db.json</label>
+      <input id="restoreDbFile" type="file" accept=".json,application/json" hidden>
+    </div>
+    <div class="set-row">
+      <div>
         <b>Delete all data</b>
         <p>Empties Containers and Daily Sales. A backup is always saved first in Saves\Backups, named with the date of the last update.</p>
       </div>
@@ -108,7 +126,7 @@ try {
     <div class="set-row info">
       <div>
         <b>Automatic saves</b>
-        <p>Every day at 10:00 and 22:00 both tables are saved as CSV in the Kuai Tracking\Saves folder, as long as the app is running.</p>
+        <p>Every day at 10:00 and 22:00 (and on <b>Save now</b>): CSV tables in <b>Saves</b> + full <b>db.json</b> in <b>Saves\Full DB</b> (~4 MB). Keeps the newest <b>20</b> of each (older ones are deleted). No Excel — CSV opens in Excel; restore uses the db.json.</p>
       </div>
     </div>
     <div class="set-row">
@@ -149,7 +167,6 @@ try {
         <span id="count" class="count"></span>
         <button id="cExport" class="btn ghost" type="button">Export XLSX</button>
         <button id="cExportCL" class="btn ghost" type="button">Export XLSX Chile</button>
-        <button id="cQuality" class="btn ghost" type="button">Download Quality</button>
         <button class="btn ghost clearf" data-clearall="c" type="button">Clear all filters</button>
         <span class="phone-only ssbox"><button id="ssBtn" class="btn ghost" type="button">Sales Start</button></span>
       </div>
@@ -230,6 +247,7 @@ try {
   <button class="sidetab season-live-only" data-panel="mktPanel" type="button"><span>Market Prices</span></button>
   <button class="sidetab" data-panel="bmPanel" type="button" id="bmTab"><span>Benchmarking</span></button>
   <button class="sidetab" data-panel="agrostaPanel" type="button" id="agrostaTab"><span>Agrosta</span></button>
+  <button class="sidetab" data-panel="qltyPanel" type="button" id="qltyTab"><span>Quality</span></button>
 </div>
 <section id="progPanel" class="sidepanel" hidden aria-label="Programs">
   <div class="sp-head"><b id="progTitle">CHERRIES PROGRAM</b><button class="x sp-close" type="button" aria-label="Close">×</button></div>
@@ -259,6 +277,7 @@ try {
   <div class="sp-head mkt-head">
     <b>MARKET PRICES</b>
     <span id="mktUpdated" class="mkt-updated">Data through —</span>
+    <a class="btn ghost" href="/santina-prices.html?v=282" target="_blank" rel="noopener">Santina chart</a>
     <button class="x sp-close" type="button" aria-label="Close">×</button>
   </div>
   <div id="mktBody"></div>
@@ -278,6 +297,18 @@ try {
   </div>
   <div id="bmSavedList" class="bm-saved-list" hidden></div>
   <div id="bmBody" class="bm-body"></div>
+</section>
+<section id="qltyPanel" class="sidepanel bm-full" hidden aria-label="Quality">
+  <div class="sp-head bm-head">
+    <b>QUALITY</b>
+    <span class="bm-head-actions">
+      <span id="qltyCount" class="qlty-count"></span>
+      <button type="button" class="btn hot" id="qltyAttach">Attach Excel</button>
+      <input id="qltyFile" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden>
+      <button class="x sp-close" type="button" aria-label="Close">×</button>
+    </span>
+  </div>
+  <div id="qltyBody" class="qlty-body"></div>
 </section>
 <section id="agrostaPanel" class="sidepanel bm-full agrosta-full" hidden aria-label="Agrosta">
   <div class="sp-head bm-head">
@@ -425,6 +456,6 @@ try {
 </div>
 
 <script src="commands.js"></script>
-<script src="app.js?v=221"></script>
+<script src="app.js?v=307"></script>
 </body>
 </html>
