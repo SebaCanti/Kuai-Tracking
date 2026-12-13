@@ -62,6 +62,17 @@ const soldCum = c => {
 const pctSold = c => { if (/^\d{4}-\d{2}-\d{2}$/.test(c.salesEnd || '')) return '100%'; const s = soldCum(c); return s.length ? Math.min(100, Math.round(s[s.length - 1][1] / palletsOf(c) * 100)) + '%' : ''; };
 const fmtBoxes = n => Math.round(n).toLocaleString('en-US');
 
+function isNetFail(e) {
+  const m = String(e?.message || e || '');
+  return e?.name === 'TypeError'
+    || /failed to fetch|networkerror|load failed|network request failed|fetching|internet connection|offline|aborted/i.test(m);
+}
+function mapFetchErr(e, offlineMsg) {
+  if (e && e.name === 'AbortError') return new Error('Server took too long. Retry — or open Start Kuai Tracking.');
+  if (isNetFail(e)) return new Error(offlineMsg || 'Could not load the data. Check your internet or VPN.');
+  return e instanceof Error ? e : new Error(String(e || 'Request failed'));
+}
+
 async function api(path, opts = {}) {
   const timeoutMs = opts.timeoutMs;
   const { timeoutMs: _drop, ...fetchOpts } = opts;
@@ -79,8 +90,7 @@ async function api(path, opts = {}) {
     res = await fetch(path, fetchOpts);
   } catch (e) {
     if (timer) clearTimeout(timer);
-    if (e && e.name === 'AbortError') throw new Error('Server took too long. Retry — or open Start Kuai Tracking.');
-    throw e;
+    throw mapFetchErr(e, 'Could not reach the Kuai Tracking server. Open "Start Kuai Tracking".');
   }
   if (timer) clearTimeout(timer);
   const data = await res.json().catch(() => ({}));
@@ -4527,6 +4537,80 @@ const REMOTE = location.protocol === 'https:' && !/^(localhost|127\.0\.0\.1|\[::
 const TRACY = !!window.KT_TRACY || /\/tracy\.html(?:$|\?)/i.test(location.pathname + location.search);
 const TRACY_USER = 'Tracy';
 const LOGIN_WEEK_KEY_TRACY = 'kt-login-week-tracy';
+const SNAP_DATA_CACHE = 'kuai-tracking-data-v1';
+/** Directory that contains app.js — stable even if the address bar omits a trailing slash. */
+function appBaseURL() {
+  try {
+    const scripts = document.getElementsByTagName('script');
+    for (let i = scripts.length - 1; i >= 0; i--) {
+      const src = scripts[i].src || '';
+      if (/\/app\.js(?:\?|$)/i.test(src)) return src.replace(/app\.js(?:\?.*)?$/i, '');
+    }
+  } catch { /* ignore */ }
+  const path = location.pathname || '/';
+  if (path.endsWith('/')) return location.origin + path;
+  if (/\.html?$/i.test(path)) return location.origin + path.replace(/\/[^/]*$/, '/');
+  return location.origin + path + '/';
+}
+function snapshotURL(file) {
+  return new URL('data/' + file, appBaseURL()).href;
+}
+function isEncryptedSnapshot(enc) {
+  return !!(enc && typeof enc === 'object' && enc.data && enc.salt && enc.iv && enc.iter);
+}
+async function readSnapshotFromCacheAPI(file) {
+  if (!('caches' in window)) return null;
+  try {
+    const cache = await caches.open(SNAP_DATA_CACHE);
+    const r = await cache.match(snapshotURL(file));
+    if (!r || !r.ok) return null;
+    const enc = await r.json();
+    return isEncryptedSnapshot(enc) ? enc : null;
+  } catch { return null; }
+}
+async function writeSnapshotToCacheAPI(file, enc) {
+  if (!('caches' in window) || !isEncryptedSnapshot(enc)) return;
+  try {
+    const cache = await caches.open(SNAP_DATA_CACHE);
+    const body = JSON.stringify(enc);
+    await cache.put(snapshotURL(file), new Response(body, {
+      status: 200,
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=31536000' },
+    }));
+  } catch { /* quota / private mode */ }
+}
+function readSnapshotFromLocal(key) {
+  try {
+    const enc = JSON.parse(localStorage.getItem(key) || 'null');
+    return isEncryptedSnapshot(enc) ? enc : null;
+  } catch { return null; }
+}
+function writeSnapshotToLocal(key, enc) {
+  if (!isEncryptedSnapshot(enc)) return;
+  try { localStorage.setItem(key, JSON.stringify(enc)); } catch { /* quota */ }
+}
+/** V229 · retry + Cache API + localStorage so flaky github.io never surfaces raw "Failed to fetch". */
+async function fetchEncryptedSnapshot(file, localKey) {
+  const url = snapshotURL(file);
+  let lastErr = null;
+  for (let i = 0; i < 3; i++) {
+    try {
+      const r = await fetch(url + '?t=' + Date.now(), { cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const enc = await r.json();
+      if (!isEncryptedSnapshot(enc)) throw new Error('Invalid snapshot');
+      writeSnapshotToLocal(localKey, enc);
+      writeSnapshotToCacheAPI(file, enc);
+      return { enc, offline: false };
+    } catch (e) {
+      lastErr = e;
+      await new Promise(res => setTimeout(res, 350 * (i + 1)));
+    }
+  }
+  const cached = await readSnapshotFromCacheAPI(file) || readSnapshotFromLocal(localKey);
+  if (cached) return { enc: cached, offline: true };
+  throw mapFetchErr(lastErr, 'Could not load the data. Check your internet or VPN.');
+}
 const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
 async function decryptSnapshot(enc, password) {
   const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
@@ -4639,17 +4723,7 @@ $('#gateForgot')?.addEventListener('click', () => {
 $('#gateHintOk')?.addEventListener('click', () => { const box = $('#gateHint'); if (box) box.hidden = true; });
 $('#gateHint')?.addEventListener('click', e => { if (e.target.id === 'gateHint') e.currentTarget.hidden = true; });
 async function loadRemote() {
-  let enc, offline = false;
-  try {
-    const r = await fetch('data/snapshot.json?t=' + Date.now(), { cache: 'no-store' });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    enc = await r.json();
-    try { localStorage.setItem('kt-enc', JSON.stringify(enc)); } catch { }
-  } catch (e) {
-    try { enc = JSON.parse(localStorage.getItem('kt-enc')); } catch { }
-    if (!enc) throw new Error('Could not load the data. Check your internet or VPN.');
-    offline = true;
-  }
+  const { enc, offline } = await fetchEncryptedSnapshot('snapshot.json', 'kt-enc');
   // View link: remember a successful login for one week
   const remembered = recalledLoginWeek();
   if (remembered) {
@@ -5245,14 +5319,9 @@ function showTracyWeek() {
 async function loadTracy() {
   let enc, offline = false;
   try {
-    const r = await fetch('data/snapshot-tracy.json?t=' + Date.now(), { cache: 'no-store' });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    enc = await r.json();
-    try { localStorage.setItem('kt-enc-tracy', JSON.stringify(enc)); } catch { }
+    ({ enc, offline } = await fetchEncryptedSnapshot('snapshot-tracy.json', 'kt-enc-tracy'));
   } catch (e) {
-    try { enc = JSON.parse(localStorage.getItem('kt-enc-tracy')); } catch { }
-    if (!enc) throw new Error('Could not load Tracy data. Publish from the PC first, or check internet / VPN.');
-    offline = true;
+    throw mapFetchErr(e, 'Could not load Tracy data. Publish from the PC first, or check internet / VPN.');
   }
   const remembered = recalledLoginWeekTracy();
   if (remembered) {
@@ -5289,7 +5358,10 @@ if (!TRACY) {
     if (state.viewOnly && !REMOTE) startEditorWatch();
   })().catch(e => {
     $('#gate').hidden = true;
-    toast(REMOTE ? e.message : 'Could not reach the Kuai Tracking server. Open "Start Kuai Tracking". ' + e.message, true);
+    const err = mapFetchErr(e, REMOTE
+      ? 'Could not load the data. Check your internet or VPN.'
+      : 'Could not reach the Kuai Tracking server. Open "Start Kuai Tracking".');
+    toast(err.message, true);
   });
   // refresh "arriving soon" and the last-save label (scheduled saves happen on the server)
   setInterval(() => { if (state.viewOnly && !document.querySelector('td.editing')) load().catch(() => { }); }, REMOTE ? 5 * 60000 : 60000);
@@ -5319,16 +5391,13 @@ if (!TRACY) {
   });
   // Refresh Tracy pallet data quietly (no login gate if the week login is still valid)
   setInterval(() => {
-    fetch('data/snapshot-tracy.json?t=' + Date.now(), { cache: 'no-store' })
-      .then(r => r.ok ? r.json() : null)
-      .then(async enc => {
-        if (!enc) return;
+    fetchEncryptedSnapshot('snapshot-tracy.json', 'kt-enc-tracy')
+      .then(async ({ enc }) => {
         const pw = recalledLoginWeekTracy();
         if (!pw) return;
         try {
           const s = await decryptSnapshot(enc, pw);
           state.containers = s.containers || [];
-          try { localStorage.setItem('kt-enc-tracy', JSON.stringify(enc)); } catch { }
           renderPallets();
         } catch { }
       }).catch(() => { });
@@ -11161,7 +11230,7 @@ document.addEventListener('keydown', e => {
 
 // current week number at the top, in Chinese (ISO week)
 // Kuai Tracking version: +1 with every change (shown in Settings)
-const APP_VERSION = 'V228';
+const APP_VERSION = 'V229';
 
 // ---------- Settings: delete one container (password) or all data ----------
 const shipSig = x => {
