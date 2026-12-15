@@ -134,6 +134,17 @@ const soldCum = c => {
 const pctSold = c => { if (/^\d{4}-\d{2}-\d{2}$/.test(c.salesEnd || '')) return '100%'; const s = soldCum(c); return s.length ? Math.min(100, Math.round(s[s.length - 1][1] / palletsOf(c) * 100)) + '%' : ''; };
 const fmtBoxes = n => Math.round(n).toLocaleString('en-US');
 
+function isNetFail(e) {
+  const m = String(e?.message || e || '');
+  return e?.name === 'TypeError'
+    || /failed to fetch|networkerror|load failed|network request failed|fetching|internet connection|offline|aborted/i.test(m);
+}
+function mapFetchErr(e, offlineMsg) {
+  if (e && e.name === 'AbortError') return new Error('Server took too long. Retry — or open Start Kuai Tracking.');
+  if (isNetFail(e)) return new Error(offlineMsg || 'Could not load the data. Check your internet or VPN.');
+  return e instanceof Error ? e : new Error(String(e || 'Request failed'));
+}
+
 async function api(path, opts = {}) {
   const timeoutMs = opts.timeoutMs;
   const retries = Number(opts.retries) || 0;
@@ -160,13 +171,17 @@ async function api(path, opts = {}) {
       if (!res.ok) {
         const localEditor = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
         if (res.status === 409 && localEditor && typeof showEditorKick === 'function') showEditorKick(data);
+        // Plain static hosts (no Kuai server) often return 404/501 with no JSON error.
+        if (!data.error && (res.status === 404 || res.status === 501 || res.status >= 500)) {
+          throw new Error('Server is not running yet. Open "Start Kuai Tracking" (or wait a few seconds after login).');
+        }
         throw new Error(data.error || `Error ${res.status}`);
       }
       return data;
     } catch (e) {
       if (timer) clearTimeout(timer);
       if (e && e.name === 'AbortError') lastErr = new Error('Server took too long. Retry — or open Start Kuai Tracking.');
-      else if (/Failed to fetch|NetworkError|Load failed|Network request failed/i.test(String(e && e.message || e))) {
+      else if (isNetFail(e)) {
         lastErr = new Error('Server is not running yet. Open "Start Kuai Tracking" (or wait a few seconds after login).');
       } else lastErr = e instanceof Error ? e : new Error(String(e));
       const retryable = /not running yet|took too long/i.test(lastErr.message || '');
@@ -4847,6 +4862,84 @@ const REMOTE = location.protocol === 'https:' && !/^(localhost|127\.0\.0\.1|\[::
 const TRACY = !!window.KT_TRACY || /\/tracy\.html(?:$|\?)/i.test(location.pathname + location.search);
 const TRACY_USER = 'Tracy';
 const LOGIN_WEEK_KEY_TRACY = 'kt-login-week-tracy';
+const SNAP_DATA_CACHE = 'kuai-tracking-data-v1';
+/** Directory that contains app.js — stable even if the address bar omits a trailing slash. */
+function appBaseURL() {
+  try {
+    const scripts = document.getElementsByTagName('script');
+    for (let i = scripts.length - 1; i >= 0; i--) {
+      const src = scripts[i].src || '';
+      if (/\/app\.js(?:\?|$)/i.test(src)) return src.replace(/app\.js(?:\?.*)?$/i, '');
+    }
+  } catch { /* ignore */ }
+  const path = location.pathname || '/';
+  if (path.endsWith('/')) return location.origin + path;
+  if (/\.html?$/i.test(path)) return location.origin + path.replace(/\/[^/]*$/, '/');
+  return location.origin + path + '/';
+}
+function snapshotURL(file) {
+  return new URL('data/' + file, appBaseURL()).href;
+}
+function isEncryptedSnapshot(enc) {
+  return !!(enc && typeof enc === 'object' && enc.data && enc.salt && enc.iv && enc.iter);
+}
+async function readSnapshotFromCacheAPI(file) {
+  if (!('caches' in window)) return null;
+  try {
+    const cache = await caches.open(SNAP_DATA_CACHE);
+    const r = await cache.match(snapshotURL(file));
+    if (!r || !r.ok) return null;
+    const enc = await r.json();
+    return isEncryptedSnapshot(enc) ? enc : null;
+  } catch { return null; }
+}
+async function writeSnapshotToCacheAPI(file, enc) {
+  if (!('caches' in window) || !isEncryptedSnapshot(enc)) return;
+  try {
+    const cache = await caches.open(SNAP_DATA_CACHE);
+    const body = JSON.stringify(enc);
+    await cache.put(snapshotURL(file), new Response(body, {
+      status: 200,
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=31536000' },
+    }));
+  } catch { /* quota / private mode */ }
+}
+function readSnapshotFromLocal(key) {
+  try {
+    const enc = JSON.parse(localStorage.getItem(key) || 'null');
+    return isEncryptedSnapshot(enc) ? enc : null;
+  } catch { return null; }
+}
+function writeSnapshotToLocal(key, enc) {
+  if (!isEncryptedSnapshot(enc)) return;
+  try { localStorage.setItem(key, JSON.stringify(enc)); } catch { /* quota */ }
+}
+/** V275 · retry + timeout + Cache API + localStorage so flaky github.io never sticks on Loading / Failed to fetch. */
+async function fetchEncryptedSnapshot(file, localKey) {
+  const url = snapshotURL(file);
+  let lastErr = null;
+  for (let i = 0; i < 3; i++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 12000);
+    try {
+      const r = await fetch(url + '?t=' + Date.now(), { cache: 'no-store', signal: ctrl.signal });
+      clearTimeout(timer);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const enc = await r.json();
+      if (!isEncryptedSnapshot(enc)) throw new Error('Invalid snapshot');
+      writeSnapshotToLocal(localKey, enc);
+      writeSnapshotToCacheAPI(file, enc);
+      return { enc, offline: false };
+    } catch (e) {
+      clearTimeout(timer);
+      lastErr = e;
+      await new Promise(res => setTimeout(res, 350 * (i + 1)));
+    }
+  }
+  const cached = await readSnapshotFromCacheAPI(file) || readSnapshotFromLocal(localKey);
+  if (cached) return { enc: cached, offline: true };
+  throw mapFetchErr(lastErr, 'Could not load the data. Check your internet or VPN.');
+}
 const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
 async function decryptSnapshot(enc, password) {
   const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
@@ -4964,17 +5057,7 @@ $('#gateForgot')?.addEventListener('click', () => {
 $('#gateHintOk')?.addEventListener('click', () => { const box = $('#gateHint'); if (box) box.hidden = true; });
 $('#gateHint')?.addEventListener('click', e => { if (e.target.id === 'gateHint') e.currentTarget.hidden = true; });
 async function loadRemote() {
-  let enc, offline = false;
-  try {
-    const r = await fetch('data/snapshot.json?t=' + Date.now(), { cache: 'no-store' });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    enc = await r.json();
-    try { localStorage.setItem('kt-enc', JSON.stringify(enc)); } catch { }
-  } catch (e) {
-    try { enc = JSON.parse(localStorage.getItem('kt-enc')); } catch { }
-    if (!enc) throw new Error('Could not load the data. Check your internet or VPN.');
-    offline = true;
-  }
+  const { enc, offline } = await fetchEncryptedSnapshot('snapshot.json', 'kt-enc');
   // View link: remember a successful login for one week
   const remembered = recalledLoginWeek();
   if (remembered) {
@@ -4986,13 +5069,20 @@ async function loadRemote() {
   }
   let msg = null;
   for (;;) {
-    const pw = await askPassword(msg, { text: 'Enter the password to view the containers.' });
+    // keepOpen: do not hide the gate before decrypt finishes (empty Tracking flash / "nothing happens")
+    const pw = await askPassword(msg, { text: 'Enter the password to view the containers.', keepOpen: true });
+    const go = $('#gateGo');
+    if (go) { go.disabled = true; go.textContent = 'Unlocking…'; }
     try {
       const s = await decryptSnapshot(enc, pw);
       rememberLoginWeek(pw);
       s.viewOnly = true;
+      if (go) go.textContent = 'Loading data…';
       return { s, offline };
-    } catch { msg = 'Wrong password. Try again.'; }
+    } catch {
+      msg = 'Wrong password. Try again.';
+      if (go) { go.disabled = false; go.textContent = 'Unlock Tracking'; }
+    }
   }
 }
 
@@ -5090,13 +5180,13 @@ async function unlockEditor() {
       return { viewOnly: true };
     }
   } catch { /* old/slow server — fall through to claim */ }
-  // V232 · claim must stay snappy (server no longer awaits Drive). Long timeouts left UI on "Starting…".
+  // V275 · claim stays snappy, but retries a few times so "Start Kuai Tracking" can finish booting.
   const claimEditorPw = (pw, quiet) => api('/api/editor/claim', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ password: pw }),
     timeoutMs: 8000,
-    retries: 0,
+    retries: quiet ? 0 : 3,
     ...(quiet ? { signal } : {}),
   });
   const viewOnlyMac = e => e?.message && /visualization-only|Mac is visualization/i.test(e.message);
@@ -5528,12 +5618,12 @@ async function load() {
   let s, offline = false;
   if (REMOTE) { ({ s, offline } = await loadRemote()); }
   else try {
-    // V229/V230 · retry while server starts; /api/state is large (~4MB) and can take >12s when busy
-    s = await api('/api/state', { timeoutMs: 25000, retries: 1 });
+    // V275 · more retries while "Start Kuai Tracking" boots the local server
+    s = await api('/api/state', { timeoutMs: 25000, retries: 4 });
     if (s.viewOnly) { try { localStorage.setItem('kt-cache', JSON.stringify(s)); } catch { } }
   } catch (e) {
     let cached = null; try { cached = JSON.parse(localStorage.getItem('kt-cache')); } catch { }
-    if (!cached) throw e;
+    if (!cached) throw mapFetchErr(e, 'Could not reach the Kuai Tracking server. Open "Start Kuai Tracking".');
     s = cached; offline = true;
   }
   state.viewOnly = !!s.viewOnly;
@@ -5656,14 +5746,9 @@ function showTracyWeek() {
 async function loadTracy() {
   let enc, offline = false;
   try {
-    const r = await fetch('data/snapshot-tracy.json?t=' + Date.now(), { cache: 'no-store' });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    enc = await r.json();
-    try { localStorage.setItem('kt-enc-tracy', JSON.stringify(enc)); } catch { }
+    ({ enc, offline } = await fetchEncryptedSnapshot('snapshot-tracy.json', 'kt-enc-tracy'));
   } catch (e) {
-    try { enc = JSON.parse(localStorage.getItem('kt-enc-tracy')); } catch { }
-    if (!enc) throw new Error('Could not load Tracy data. Publish from the PC first, or check internet / VPN.');
-    offline = true;
+    throw mapFetchErr(e, 'Could not load Tracy data. Publish from the PC first, or check internet / VPN.');
   }
   const remembered = recalledLoginWeekTracy();
   if (remembered) {
@@ -5677,20 +5762,31 @@ async function loadTracy() {
   let msg = null;
   for (;;) {
     const cred = await askTracyLogin(msg);
+    const go = $('#gateGo');
+    if (go) { go.disabled = true; go.textContent = 'Unlocking…'; }
     try {
       const s = await decryptSnapshot(enc, cred.password);
       rememberLoginWeekTracy(cred.password);
       state.containers = s.containers || [];
       state.viewOnly = true;
       return { offline };
-    } catch { msg = 'Wrong password. Try again.'; }
+    } catch {
+      msg = 'Wrong password. Try again.';
+      if (go) { go.disabled = false; go.textContent = 'Open Pallet Finder'; }
+    }
   }
 }
 
 if (!TRACY) {
   bind();
   setEdit(state.edit);
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => { });
+  // V275 · register SW and force activate the new shell cache (fixes stuck old SW after publish)
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('sw.js').then(reg => {
+      try { reg.update(); } catch { /* ignore */ }
+      if (reg.waiting) try { reg.waiting.postMessage({ type: 'SKIP_WAITING' }); } catch { /* ignore */ }
+    }).catch(() => { });
+  }
   const showBootGate = (label, errText) => {
     const gate = $('#gate');
     if (!gate) return;
@@ -5698,7 +5794,9 @@ if (!TRACY) {
     pickGateScene();
     gate.hidden = false;
     const text = $('#gateText');
-    if (text) text.textContent = EDITOR_GATE_TEXT || 'Enter the password to view the containers.';
+    if (text) text.textContent = REMOTE
+      ? 'Enter the password to view the containers.'
+      : (EDITOR_GATE_TEXT || 'Enter the password to view the containers.');
     const err = $('#gateErr');
     if (err) { err.hidden = !errText; err.textContent = errText || ''; }
     const go = $('#gateGo');
@@ -5715,10 +5813,10 @@ if (!TRACY) {
     if (pw) pw.disabled = false;
   };
   (async () => {
-    // V232 · show Opening briefly; never leave password locked forever on a hung claim
-    showBootGate('Opening…');
+    // V275 · never leave the gate stuck on Opening/Loading with a dead button
+    showBootGate(REMOTE ? 'Loading data…' : 'Opening…');
     if (!REMOTE) await unlockEditor();
-    showBootGate('Loading data…');
+    if (!REMOTE) showBootGate('Loading data…');
     await load();
     if (!Array.isArray(state.containers) || !state.containers.length) {
       throw new Error('No container data loaded. Click Retry or open Start Kuai Tracking.');
@@ -5728,7 +5826,10 @@ if (!TRACY) {
     unlockGateViewport();
     if (state.viewOnly && !REMOTE) startEditorWatch();
   })().catch(e => {
-    const msg = String(e && e.message || e);
+    const err = mapFetchErr(e, REMOTE
+      ? 'Could not load the data. Check your internet or VPN.'
+      : 'Could not reach the Kuai Tracking server. Open "Start Kuai Tracking".');
+    const msg = String(err.message || e);
     const nice = REMOTE ? msg
       : (msg.includes('Start Kuai Tracking') || msg.includes('Retry') ? msg
         : 'Could not load Kuai Tracking. ' + msg);
@@ -5763,16 +5864,13 @@ if (!TRACY) {
   });
   // Refresh Tracy pallet data quietly (no login gate if the week login is still valid)
   setInterval(() => {
-    fetch('data/snapshot-tracy.json?t=' + Date.now(), { cache: 'no-store' })
-      .then(r => r.ok ? r.json() : null)
-      .then(async enc => {
-        if (!enc) return;
+    fetchEncryptedSnapshot('snapshot-tracy.json', 'kt-enc-tracy')
+      .then(async ({ enc }) => {
         const pw = recalledLoginWeekTracy();
         if (!pw) return;
         try {
           const s = await decryptSnapshot(enc, pw);
           state.containers = s.containers || [];
-          try { localStorage.setItem('kt-enc-tracy', JSON.stringify(enc)); } catch { }
           renderPallets();
         } catch { }
       }).catch(() => { });
@@ -13093,7 +13191,7 @@ document.addEventListener('keydown', e => {
 
 // current week number at the top, in Chinese (ISO week)
 // Kuai Tracking version: +1 with every change (shown in Settings)
-const APP_VERSION = 'V274';
+const APP_VERSION = 'V275';
 
 // V249 · Keep panel / window scroll when UI re-renders after a click
 renderContainers = kuaiWrapRender(renderContainers);
