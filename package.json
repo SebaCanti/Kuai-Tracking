@@ -1,0 +1,13 @@
+{
+  "name": "kuai-tracking",
+  "version": "276.0.0",
+  "private": true,
+  "description": "Kuai Tracking — local editable server + GitHub Pages view link",
+  "scripts": {
+    "start": "node server/index.js",
+    "server": "node server/index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

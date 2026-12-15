@@ -1,0 +1,7 @@
+# Local editable server state (password hash + live DB — do not publish)
+data/local-config.json
+data/db.json
+data/db.json.tmp
+data/history/
+Saves/
+node_modules/

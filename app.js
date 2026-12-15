@@ -5180,16 +5180,27 @@ async function unlockEditor() {
       return { viewOnly: true };
     }
   } catch { /* old/slow server — fall through to claim */ }
-  // V275 · claim stays snappy, but retries a few times so "Start Kuai Tracking" can finish booting.
+  // V276 · claim must finish fast. Old servers that await Drive hang forever — fail clearly, retry briefly.
   const claimEditorPw = (pw, quiet) => api('/api/editor/claim', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ password: pw }),
-    timeoutMs: 8000,
-    retries: quiet ? 0 : 3,
+    timeoutMs: quiet ? 8000 : 20000,
+    retries: quiet ? 0 : 1,
     ...(quiet ? { signal } : {}),
   });
   const viewOnlyMac = e => e?.message && /visualization-only|Mac is visualization/i.test(e.message);
+  const mapClaimErr = e => {
+    const m = String(e && e.message || e || '');
+    if (/took too long|not running yet|Failed to fetch|NetworkError/i.test(m)) {
+      return new Error('Local server did not finish unlock in time. Close other Kuai windows, run Start-Kuai-Tracking.cmd from this folder, then Retry.');
+    }
+    return e instanceof Error ? e : new Error(m || 'Wrong password.');
+  };
+  // Quick readiness probe (new local server answers instantly)
+  try {
+    await api('/api/health', { timeoutMs: 2500, retries: 1, signal });
+  } catch { /* old server without /api/health — continue to claim */ }
   const remembered = recalledLoginWeek();
   if (remembered) {
     try {
@@ -5228,7 +5239,8 @@ async function unlockEditor() {
         startEditorWatch();
         return { viewOnly: true };
       }
-      msg = e.message || 'Wrong password.';
+      const err = mapClaimErr(e);
+      msg = err.message || 'Wrong password.';
       if (go) { go.disabled = false; go.textContent = 'Unlock Tracking'; }
     }
   }
@@ -5618,9 +5630,9 @@ async function load() {
   let s, offline = false;
   if (REMOTE) { ({ s, offline } = await loadRemote()); }
   else try {
-    // V275 · more retries while "Start Kuai Tracking" boots the local server
-    s = await api('/api/state', { timeoutMs: 25000, retries: 4 });
-    if (s.viewOnly) { try { localStorage.setItem('kt-cache', JSON.stringify(s)); } catch { } }
+    // V276 · retries while Start boots; also cache editor state for faster reopen
+    s = await api('/api/state', { timeoutMs: 30000, retries: 4 });
+    try { localStorage.setItem('kt-cache', JSON.stringify(s)); } catch { }
   } catch (e) {
     let cached = null; try { cached = JSON.parse(localStorage.getItem('kt-cache')); } catch { }
     if (!cached) throw mapFetchErr(e, 'Could not reach the Kuai Tracking server. Open "Start Kuai Tracking".');
@@ -5780,12 +5792,18 @@ async function loadTracy() {
 if (!TRACY) {
   bind();
   setEdit(state.edit);
-  // V275 · register SW and force activate the new shell cache (fixes stuck old SW after publish)
+  // V276 · SW only on github.io. On localhost it fights the editable Start server (stale shell / hung feel).
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('sw.js').then(reg => {
-      try { reg.update(); } catch { /* ignore */ }
-      if (reg.waiting) try { reg.waiting.postMessage({ type: 'SKIP_WAITING' }); } catch { /* ignore */ }
-    }).catch(() => { });
+    if (REMOTE) {
+      navigator.serviceWorker.register('sw.js').then(reg => {
+        try { reg.update(); } catch { /* ignore */ }
+        if (reg.waiting) try { reg.waiting.postMessage({ type: 'SKIP_WAITING' }); } catch { /* ignore */ }
+      }).catch(() => { });
+    } else {
+      navigator.serviceWorker.getRegistrations?.().then(rs => {
+        rs.forEach(r => r.unregister().catch(() => { }));
+      }).catch(() => { });
+    }
   }
   const showBootGate = (label, errText) => {
     const gate = $('#gate');
@@ -5818,12 +5836,19 @@ if (!TRACY) {
     if (!REMOTE) await unlockEditor();
     if (!REMOTE) showBootGate('Loading data…');
     await load();
-    if (!Array.isArray(state.containers) || !state.containers.length) {
-      throw new Error('No container data loaded. Click Retry or open Start Kuai Tracking.');
+    if (!Array.isArray(state.containers)) {
+      throw new Error('No container data loaded. Click Retry or open Start-Kuai-Tracking.');
+    }
+    // Local editor may open empty (then Restore db.json / upload). Phone view still needs rows.
+    if (REMOTE && !state.containers.length) {
+      throw new Error('No container data loaded. Click Retry or check the published snapshot.');
     }
     const pw = $('#gatePw'); if (pw) pw.disabled = false;
     $('#gate').hidden = true;
     unlockGateViewport();
+    if (!REMOTE && !state.containers.length) {
+      toast('No containers yet. Use Settings → Restore db.json, or Upload file.');
+    }
     if (state.viewOnly && !REMOTE) startEditorWatch();
   })().catch(e => {
     const err = mapFetchErr(e, REMOTE
@@ -13191,7 +13216,7 @@ document.addEventListener('keydown', e => {
 
 // current week number at the top, in Chinese (ISO week)
 // Kuai Tracking version: +1 with every change (shown in Settings)
-const APP_VERSION = 'V275';
+const APP_VERSION = 'V276';
 
 // V249 · Keep panel / window scroll when UI re-renders after a click
 renderContainers = kuaiWrapRender(renderContainers);

@@ -2,7 +2,7 @@
 // Network-first for HTML/JS/CSS so GitHub Pages updates are not stuck on Mac/phone.
 // Snapshots are cached under a stable URL (no ?t=) so offline / flaky github.io still opens.
 // Never resolve respondWith(undefined) — that becomes TypeError: Failed to fetch in the page.
-const CACHE = 'kuai-tracking-v275';
+const CACHE = 'kuai-tracking-v276';
 const DATA_CACHE = 'kuai-tracking-data-v1';
 const SHELL = ['./', 'index.html', 'icon.svg', 'manifest.json', 'img/gesex.png', 'img/fruitcolor.jpg'];
 
