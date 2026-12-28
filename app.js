@@ -560,11 +560,6 @@ function chileExportPrice(r) {
   if (CHILE_HIDE_ALL_PRICES.has(no)) return '';
   return r.price ?? '';
 }
-function isChileExportRowHidden(r) {
-  const no = chileNormContainer(dailyField(r, 'containerNo'));
-  if (no === CHILE_ONLY_L60) return !/^L$/i.test(String(r.size || '').trim());
-  return CHILE_HIDE_ALL_PRICES.has(no);
-}
 /** Daily cell value: Vessel Name (and blank shared fields) always follow Tracking. */
 function dailyField(r, k) {
   const c = byVessel(r.vesselCode, r.transport);
@@ -4839,7 +4834,7 @@ function bind() {
     const chileKeys = ['transport', 'cStatus', 'date', 'market', 'client', 'vesselCode', 'containerNo', 'vesselName', 'species', 'variety', 'packType', 'label', 'category', 'size', 'price'];
     const chileCols = chileKeys.map(k => TCOLS.find(c => c.k === k)).filter(Boolean);
     const rows = allSales()
-      .filter(r => !isGenericaLabel(r.label) && !isChileExportRowHidden(r))
+      .filter(r => !isGenericaLabel(r.label) && String(chileExportPrice(r) ?? '').trim() !== '')
       .sort((a, b) => (b.date || '').localeCompare(a.date || '') || String(a.vesselCode).localeCompare(String(b.vesselCode)) || bySize(a.size, b.size));
     const cell = (r, c) => {
       if (c.date) return fmt(r[c.k]);
